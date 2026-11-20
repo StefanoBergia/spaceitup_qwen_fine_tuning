@@ -46,6 +46,16 @@ class Camera:
         return (fwd > MIN_FWD_M) & (uv[:, 0] >= 0) & (uv[:, 0] <= 1) & (uv[:, 1] >= 0) & (uv[:, 1] <= 1)
 
 
+def route_entry_uv(cam, route_xz, step_m=0.05):
+    """Where a floor route first enters the image: the first point of the route, densified at `step_m`,
+    inside the frame (normalized [u, v]); None if it never does. Two-way frames (spec
+    2026-11-20-twoway-frames-design.md) need both routes of a frame to share it."""
+    pts = densify(np.asarray(route_xz, float), step_m)
+    uv, fwd = cam.uv(pts)
+    m = Camera.in_frame(uv, fwd)
+    return uv[int(np.argmax(m))] if m.any() else None
+
+
 class Grid:
     """The rover's occupancy map: row <- z, col <- x (same frame as roverbench's OccupancyMap)."""
 
