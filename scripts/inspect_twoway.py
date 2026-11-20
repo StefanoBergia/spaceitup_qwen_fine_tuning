@@ -81,7 +81,10 @@ def summarize(rows, reports):
         "samples": len(rows), "two_way_samples": len(two),
         "errors": sum("error" in r for r in rows),
         "not_two_accepted": sum(r.get("n_accepted") not in (None, 2) for r in rows),
-        "shared_entry_rate": (float(np.mean([g <= SHARED_ENTRY_MAX for g in gaps])) if gaps else None),
+        # a route that never enters the image cannot share an entry: it counts as not shared
+        "shared_entry_rate": (float(np.mean([r.get("entry_gap") is not None
+                                             and r["entry_gap"] <= SHARED_ENTRY_MAX for r in two]))
+                              if two else None),
         "entry_gap_quantiles": (np.quantile(gaps, [0.5, 0.9, 0.99]).round(4).tolist() if gaps else None),
         "both_describable_rate": (float(np.mean([all(x == "ok" for x in r["reasons"]) for r in two]))
                                   if two else None),
