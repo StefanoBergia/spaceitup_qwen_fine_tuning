@@ -15,8 +15,8 @@ SDXL pass has not run yet).
 
     export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
     uv run python scripts/inspect_twoway.py \
-        --root /nfs/home/bergia/Projects/SPACEITUP/spaceitup-habitat/output/twoway/train \
-        --root /nfs/home/bergia/Projects/SPACEITUP/spaceitup-habitat/output/twoway/val \
+        --root /nfs/home/bergia/Projects/SPACEITUP/spaceitup-habitat/output/twoway_r030/train \
+        --root /nfs/home/bergia/Projects/SPACEITUP/spaceitup-habitat/output/twoway_r030/val \
         --out-json outputs/twoway_pilot.json --out-html outputs/twoway_pilot.html
 """
 

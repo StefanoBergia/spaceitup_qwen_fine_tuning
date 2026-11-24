@@ -189,3 +189,40 @@ and trains. Its design starts from the pilot numbers.
 
 Config key names, how the forced-route variant is factored out of `chords.py`, the straightening code, the
 review page's exact layout, and test structure.
+
+## Addendum 2026-11-23: after the first pilot (user: "go with 0.3 m and set up the pilot")
+
+**First pilot (5 train + 3 val scenes, 0.5 m rover, photo 2.5 m): 0 frames.** Those scenes have no free-standing
+obstacle, and on the rover grid a random start's first blocked cell is a median 0.55–1.1 m away, so the
+"drop a start closer than `trigger_m`" rule (§1) passed ~9% of chords. CPU projections (same miner, planner
+and a geometric in-view check; scratchpad scripts, not kept) over the HM3D scenes:
+
+| setting | train frames | val frames |
+|---|---|---|
+| as designed (0.5 m, photo 2.5 m) | 179 | 24 |
+| + start may back up | 259 | 32 |
+| + photo 2.0 m, wall-joined chords allowed | ~370 | 39 |
+| rover 0.4 m | ~700 | 66 |
+| **rover 0.3 m (picked)** | **~1,900** | **200** |
+
+Train is scaled from 150 sampled scenes; val is all 100. Only ~100 scenes have a two-sided obstacle at 0.5 m.
+
+**Decisions (supersede §1 and the size target where they differ):**
+1. **Rover radius 0.3 m** (`rover_radius: 0.3`, ~60 cm wide) for the two-way frames. Accepted cost: these routes
+   keep 0.3 m from obstacles, the d2/d3 frames 0.5 m; part 2 must treat the radius as part of the data's
+   definition (and it should match the real rover).
+2. **Photo 2.0 m** before the first blocked cell (`motion.trigger_m: 2.0`). The split point is then clamped to
+   1.2 m ahead of the camera (0.8 m before the obstacle), still in view.
+3. **The start backs up** (`two_way.backup_start: true`, new, default false): a start nearer than `trigger_m` is
+   moved back along the chord to `trigger_m` instead of being dropped — only when the moved start snaps within
+   5 cm on the same floor and the grid line from it to the obstacle is clear (counts `backup_off_navmesh`,
+   `backup_line_blocked`).
+4. **Wall-joined chords go to the planner too** (`quota_doorway: 200`, `quota_detour: 200`, not binding). §2's
+   checks (two sides, ≥ 0.25 m² between the routes, no doubling back, both in view) decide; at 0.3 m ~15% of
+   projected frames come from such chords. This replaces the "no doorway frames" non-goal.
+5. **Size target: ~1,900 train / ~200 val frames** before yaw copies (200 val ≈ ±7 points on pair success; val
+   frames are clustered — 10 scenes give 64% — so treat it as wider).
+6. **Pilot 2** on the projection's best scenes — train 00195, 00008, 00139, 00409, 00168; val 00831, 00894,
+   00842 — into `output/twoway_r030/{train,val}` (the old `output/twoway/` stays as is). The real
+   `make_dataset.py` mines exactly the projected chords on all 8 (CPU check); projected frames 118 train / 59 val.
+   The review page and the user's go-ahead come before the full run, as in §5.
