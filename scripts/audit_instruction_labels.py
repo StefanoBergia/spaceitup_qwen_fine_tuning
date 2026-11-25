@@ -51,6 +51,15 @@ texts. Is each text true of its own route (steps and stop), and are the two stop
 Gate >= 90% of pairs true.
     uv run scripts/audit_instruction_labels.py --mode steer --n 50     # -> outputs/steer_audit.html
 
+--mode d4 (the d4 compose gate, 2026-11-25): (a) 40 two-way frames whose two routes both passed, the two routes as tiles
+side by side with the CUT text (rover_vlm.d4.d4_text) under each, marks OK / wrong side / wrong name / unsure per route,
+gate >= 90% OK; (b) 30 d3 texts that end in an in-view stop, shown before -> after the cut, marks reads fine / broken,
+gate >= 95% reads fine. Same marks collection and doc ids as --mode d1.
+    uv run scripts/audit_instruction_labels.py --mode d4 \
+        --events data/prepared_habitat_d4/events_eval.jsonl --objects data/prepared_habitat_d4/objects_eval.jsonl \
+        --desc outputs/instr_labels_d4/desc_gate_c1_d4.jsonl --out outputs/d4_label_audit.html
+    (--d3-texts data/prepared_habitat_instr_v5/eval_desc_entry.json, --n-frames 40, --n-texts 30, --seed 0)
+
 Route checker manifests (spec docs/superpowers/specs/2026-11-16-route-checker-design.md), no page:
 --mode check-calibration: the saved audit pages + the user's marks -> manifest.jsonl + the pages' own JPEGs (what the
 user judged); --mode check-manifest: every passed d3 text of a split, its image drawn like the d3 label audit.
@@ -83,8 +92,10 @@ from PIL import Image, ImageDraw
 
 import numpy as np
 
+from rover_vlm import d4
 from rover_vlm.descriptions import PROMPT_VERSION, naming_image, summarize_d1, template_description
 from rover_vlm.habitat_choice import _draw_badge, _font
+from rover_vlm.habitat_data import build_record
 from rover_vlm.instructions import _answer_path, render_generation_jpeg, with_instruction
 from rover_vlm.landmarks import Camera
 from rover_vlm.landmark_check import OPENING_WORDS, beside_categories, name_matches, target_categories
@@ -810,6 +821,107 @@ def check_manifest_main(args):
     print(f"{len(rows)} rows -> {out / 'manifest.jsonl'}")
 
 
+VERDICTS["d4"] = [
+    {"v": "ok", "label": "OK", "help": "The text is true of this route (sides, names) and reads naturally; the goal pins the end"},
+    {"v": "side", "label": "Wrong side", "help": "A side word does not match how the route passes"},
+    {"v": "name", "label": "Wrong name", "help": "An object is misnamed or is not the numbered thing"},
+    {"v": "unsure", "label": "Can't tell", "help": "Too ambiguous from this frame"},
+]
+VERDICTS["d4_text"] = [
+    {"v": "fine", "label": "Reads fine", "help": "The cut text is a complete, natural sentence"},
+    {"v": "broken", "label": "Broken", "help": "The cut left a dangling or ungrammatical text"},
+]
+D4_GATES = {"route": 0.90, "text": 0.95}
+D4_NO_TEXT = "(no description \u2014 goes to the no-description pool)"
+
+
+def d4_audit_sample(desc_rows, events_rows, n_frames=40, seed=0):
+    """Pairs of rows (the gate file's rows) of one two-way frame, both passed and both with a described events row,
+    at most n_frames of them, deterministic per seed. Each pair is ordered by route id."""
+    ev = {r["id"]: r for r in events_rows if r.get("reason") is None}
+    frames = {}
+    for r in desc_rows:
+        if r.get("passed") and r["id"] in ev:
+            frames.setdefault(r.get("pair_id") or ev[r["id"]].get("pair_id"), []).append(r)
+    both = sorted(k for k, v in frames.items() if k and len(v) == 2)
+    picked = random.Random(seed).sample(both, min(n_frames, len(both)))
+    return [tuple(sorted(frames[k], key=lambda r: r["id"])) for k in picked]
+
+
+def d4_cut(text, ev_row):
+    """(text the model will see, or None when the cut empties it) for a passed two-way text."""
+    return d4.d4_text(text, d4.ending_type(ev_row["stop"]))[0]
+
+
+def d4_route_items(pair, ev, objects):
+    """The two route items of one frame: tiles drawn like --mode d3, the cut text as the caption."""
+    items = []
+    for slot, row in enumerate(pair):
+        e = ev[row["id"]]
+        rec = build_record(Path(e["sample_dir"]), framing="endpoints", candidate=e["candidate_index"],
+                           meta_extra={"side": "", "kind": "twoway"})
+        if rec is None:
+            return []
+        rec["id"] = row["id"]
+        cut = d4_cut(row["description"], e)
+        it = events_item(rec, e, objects, text=cut or D4_NO_TEXT, dashed=True)
+        it.update(group="route", slot=slot, partner=pair[1 - slot]["id"], verdicts=VERDICTS["d4"],
+                  panel=it["instruction"], caption=f"two-way frame {row.get('pair_id')} \u00b7 text from {row['instruction_source']}"
+                  + (f" \u00b7 cut from: {row['description']}" if cut != row["description"] else ""))
+        items.append(it)
+    return items
+
+
+def d4_text_items(records, n, seed):
+    """n d3 texts whose ending is an in-view stop: before -> after the cut. Text only, no image."""
+    stops = [r for r in records if ((r["habitat_meta"].get("desc_check") or {}).get("ending") or {}).get("type") == "stop"]
+    picked = random.Random(seed).sample(stops, min(n, len(stops)))
+    items = []
+    for r in picked:
+        before = r["habitat_meta"]["instruction"]
+        after = d4.d4_text(before, "stop")[0]
+        items.append({"id": r["id"], "group": "text", "before": before, "after": after, "verdicts": VERDICTS["d4_text"],
+                      "panel": f"\u201c{before}\u201d \u2192 " + (f"\u201c{after}\u201d" if after else D4_NO_TEXT),
+                      "caption": "d3 text with an in-view stop, before \u2192 after the cut", "instruction": after or D4_NO_TEXT,
+                      "img": ""})
+    return items
+
+
+def d4_main(args):
+    if not (args.events and args.objects and args.desc):
+        raise SystemExit("--mode d4 needs --events events_eval.jsonl, --objects objects_eval.jsonl and --desc desc_gate_c1_d4.jsonl")
+    check_events_schema(args.events)
+    ev_rows = jsonl(args.events)
+    ev = {r["id"]: r for r in ev_rows}
+    objects = {o["object_id"]: o for o in jsonl(args.objects)}
+    desc = [r for p in args.desc for r in jsonl(p)]
+    pairs = d4_audit_sample(desc, ev_rows, n_frames=args.n_frames, seed=args.seed)
+    route_items, skipped = [], 0
+    for pair in pairs:
+        got = d4_route_items(pair, ev, objects)
+        route_items += got
+        skipped += not got
+    text_items = d4_text_items(json.loads(args.d3_texts.read_text()), args.n_texts, args.seed)
+    items = route_items + text_items
+    n_passed = sum(bool(r.get("passed")) for r in desc)
+    pop = {"rows": len(desc), "passed": n_passed, "frames_both_passed": len(pairs), "frames_skipped": skipped,
+           "no_text_after_cut": sum(not i["after"] for i in text_items)}
+    title = "d4 Label Audit"
+    sub = ("(a) Each frame shows its two routes side by side (magenta route, orange numbered steps, green stop object); "
+           "under each tile is the text the model will see after the stop clause is cut. Mark the highlighted route: is the text true of it? "
+           f"Gate: at least {D4_GATES['route']:.0%} OK. (b) Text-only items show a d3 text before and after the cut: does the cut text read fine? "
+           f"Gate: at least {D4_GATES['text']:.0%} reads fine. Scoring happens later from the marks.")
+    payload = {"items": items, "population": pop, "seed": args.seed, "mode": "d4", "verdicts": VERDICTS["d4"] + VERDICTS["d4_text"],
+               "source": " ".join(map(str, args.desc)), "title": title, "sub": sub, "gates": D4_GATES}
+    html = TEMPLATE.read_text().replace("/*__DATA__*/null", json.dumps(payload))
+    html = html.replace("<title>Instruction Label Audit</title>", f"<title>{title}</title>", 1)
+    out = args.out or REPO_ROOT / "outputs" / "d4_label_audit.html"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(html)
+    print(f"d4 audit: {len(route_items)} route tiles ({len(pairs) - skipped} frames, {skipped} skipped), "
+          f"{len(text_items)} texts (population {pop}) -> {out} ({out.stat().st_size / 1e6:.1f} MB)")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--n", type=int, default=100)
@@ -817,7 +929,7 @@ def main() -> None:
                     help="fraction drawn from the 'opposite' side of pairs (weighted back when scoring)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--mode", choices=["labels", "geometry", "semantic", "events", "d1", "steer", "turns", "endings", "names",
-                                       "stops", "check-calibration", "check-manifest"],
+                                       "stops", "d4", "check-calibration", "check-manifest"],
                     default="labels")
     ap.add_argument("--pages", nargs="+", default=None, metavar="SLUG=HTML=MARKS_DIR",
                     help="--mode check-calibration: saved audit pages with their marks dirs")
@@ -844,6 +956,10 @@ def main() -> None:
     ap.add_argument("--n-bent", type=int, default=20, help="--mode turns: routes d1 dropped as no_events_bent that d2 describes")
     ap.add_argument("--n-spur", type=int, default=30, help="--mode turns: routes dropped as spur")
     ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--n-frames", type=int, default=40, help="--mode d4: two-way frames (two route tiles each)")
+    ap.add_argument("--n-texts", type=int, default=30, help="--mode d4: d3 stop texts before -> after the cut")
+    ap.add_argument("--d3-texts", type=Path, default=REPO_ROOT / "data" / "prepared_habitat_instr_v5" / "eval_desc_entry.json",
+                    help="--mode d4: the d3 eval records whose stop-ending texts are cut")
     ap.add_argument("--sample-dir", type=Path, default=REPO_ROOT / "data" / "prepared_habitat_instr_v4" / "naming_ab",
                     help="--mode names / --score-marks: objects_sample.jsonl + names_V*.jsonl (naming fix)")
     ap.add_argument("--names-glob", default="names_V*.jsonl",
@@ -855,6 +971,9 @@ def main() -> None:
 
     if args.mode in ("check-calibration", "check-manifest"):
         check_manifest_main(args)
+        return
+    if args.mode == "d4":
+        d4_main(args)
         return
     if args.mode == "stops":
         if not (args.events and args.objects):

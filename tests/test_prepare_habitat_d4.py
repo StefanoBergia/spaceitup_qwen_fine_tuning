@@ -274,3 +274,95 @@ def test_finalize_missing_compose_rows_need_allow_missing(tmp_path, capsys):
     prep.stage_finalize(args)
     assert _load(args, "eval_d4_pairs") == [] and len(_load(args, "eval_d4_notext_twoway")) == 1
     assert _load(args, "meta_d4")["twoway"]["train"]["routes"] == {"unlabelled": 4}
+
+
+# --- the d4 label-audit page (scripts/audit_instruction_labels.py --mode d4) ---------------------------------------
+
+def _audit():
+    spec = importlib.util.spec_from_file_location(
+        "audit_instruction_labels", Path(__file__).resolve().parent.parent / "scripts" / "audit_instruction_labels.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _gate_rows(frames, passed=lambda fi, ri: True):
+    """Gate-file rows (and matching events rows) for `frames` two-way frames of two routes."""
+    desc, ev = [], []
+    for fi in range(frames):
+        for ri in (1, 2):
+            rid = f"f{fi:03d}_r{ri}"
+            desc.append({"id": rid, "pair_id": f"f{fi:03d}", "kind": "twoway", "passed": passed(fi, ri),
+                         "description": LEFT_TEXT, "instruction_source": "cosmos", "rejects": []})
+            ev.append({"id": rid, "pair_id": f"f{fi:03d}", "reason": None, "stop": {"type": "distance", "object": None}})
+    return desc, ev
+
+
+def test_audit_sample_only_frames_with_both_routes_passed():
+    audit = _audit()
+    desc, ev = _gate_rows(60, passed=lambda fi, ri: not (fi % 3 == 0 and ri == 2))   # every third frame loses a route
+    pairs = audit.d4_audit_sample(desc, ev, n_frames=40, seed=0)
+    assert len(pairs) == 40
+    for a, b in pairs:
+        assert a["pair_id"] == b["pair_id"] and a["id"] != b["id"] and a["passed"] and b["passed"]
+        assert int(a["pair_id"][1:]) % 3 != 0
+    assert len({a["pair_id"] for a, _ in pairs}) == 40
+
+
+def test_audit_sample_is_capped_and_deterministic_per_seed():
+    audit = _audit()
+    desc, ev = _gate_rows(25)
+    assert len(audit.d4_audit_sample(desc, ev, n_frames=40, seed=0)) == 25      # fewer frames than asked: all of them
+    desc, ev = _gate_rows(100)
+    one = audit.d4_audit_sample(desc, ev, seed=3)
+    assert len(one) == 40 and one == audit.d4_audit_sample(desc[::-1], ev, seed=3)
+    assert one != audit.d4_audit_sample(desc, ev, seed=4)
+
+
+def test_audit_sample_skips_routes_without_a_described_events_row():
+    audit = _audit()
+    desc, ev = _gate_rows(5)
+    ev[0]["reason"] = "no_events_bent"      # frame 0's first route has no events row to draw
+    assert {a["pair_id"] for a, _ in audit.d4_audit_sample(desc, ev)} == {f"f{i:03d}" for i in range(1, 5)}
+
+
+def test_d4_mode_builds_the_page_end_to_end(tmp_path, monkeypatch):
+    audit = _audit()
+    ev, desc = [], []
+    for fi in range(3):
+        sd = tmp_path / "samples" / f"f{fi:03d}"
+        write_sample(sd, **UV)
+        for ri in (0, 1):
+            rid = f"f{fi:03d}_r{ri}"
+            stop = {"type": "distance", "object": None} if ri == 0 else {"type": "behind", "object": None}
+            ev.append({"id": rid, "sample_dir": str(sd), "image": str(sd / "fpv_enhanced.png"), "candidate_index": ri,
+                       "reason": None, "events": [], "stop": stop, "pair_id": f"f{fi:03d}", "kind": "twoway"})
+            desc.append({"id": rid, "pair_id": f"f{fi:03d}", "kind": "twoway", "passed": True, "instruction_source": "cosmos",
+                         "description": "Go left of the sofa, then stop just past the lamp."})
+    # a text with nothing before its stop clause: the cut empties it
+    desc[0]["description"] = "Stop just past the lamp."
+    _write_jsonl(tmp_path / "ev" / "events_eval.jsonl", ev)
+    (tmp_path / "ev" / "events_meta.json").write_text(json.dumps({"schema": "d2-endings"}))
+    _write_jsonl(tmp_path / "ev" / "objects_eval.jsonl", [])
+    _write_jsonl(tmp_path / "desc.jsonl", desc)
+    d3 = [{"id": f"t{i}", "habitat_meta": {"instruction": "Go left of the sofa, then stop just past the lamp." if i else "Stop at the door.",
+                                           "desc_check": {"ending": {"type": "stop" if i < 4 else "behind"}}}} for i in range(6)]
+    (tmp_path / "d3.json").write_text(json.dumps(d3))
+    out = tmp_path / "page" / "d4_label_audit.html"
+    monkeypatch.setattr(sys, "argv", ["audit", "--mode", "d4", "--events", str(tmp_path / "ev" / "events_eval.jsonl"),
+                                      "--objects", str(tmp_path / "ev" / "objects_eval.jsonl"), "--desc", str(tmp_path / "desc.jsonl"),
+                                      "--d3-texts", str(tmp_path / "d3.json"), "--out", str(out)])
+    audit.main()
+    html = out.read_text()
+    payload = json.loads(html.split("const DATA = ", 1)[1].split(";\nconst items", 1)[0])
+    routes = [i for i in payload["items"] if i["group"] == "route"]
+    texts = [i for i in payload["items"] if i["group"] == "text"]
+    assert len(routes) == 6 and len(texts) == 4 and "<title>d4 Label Audit</title>" in html
+    by_id = {i["id"]: i for i in routes}
+    assert by_id["f000_r0"]["instruction"] == audit.D4_NO_TEXT           # emptied by the cut: still shown, still markable
+    assert by_id["f001_r0"]["instruction"] == "Go left of the sofa."     # the stop clause is cut
+    assert by_id["f001_r1"]["instruction"] == "Go left of the sofa, then stop just past the lamp."   # behind ending kept
+    assert by_id["f001_r0"]["partner"] == "f001_r1" and by_id["f001_r0"]["img"].startswith("data:image/jpeg")
+    assert [v["v"] for v in by_id["f001_r0"]["verdicts"]] == ["ok", "side", "name", "unsure"]
+    assert [v["v"] for v in texts[0]["verdicts"]] == ["fine", "broken"] and all(t["before"] for t in texts)
+    assert "90%" in payload["sub"] and "95%" in payload["sub"]
