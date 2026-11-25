@@ -3,15 +3,20 @@
 rows: list every accepted route of the two-way frames (the generator clone's twoway_r030 trees) as labelset rows
     in data/prepared_habitat_d4/labelset_{train,eval}.json (root split val -> eval). A root that does not exist yet
     is skipped with a message. twoway_r030_aug/val is skipped by design (eval uses originals only).
+v0-names: names_{train,eval}_V0.jsonl = a copy of names_{set}_V1_n2.jsonl (Gemma n2), the C1 chooser's per-object
+    fallback (naming_variants.sbatch); refuses to overwrite a V0 file without --force.
 events: route events + objects to name for those rows (d2 stops), the same files as prepare_habitat_instr.py events.
 
     export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
     uv run scripts/prepare_habitat_d4.py rows [--originals-only]
     uv run scripts/prepare_habitat_d4.py events --limit 200      # smoke run
     uv run scripts/prepare_habitat_d4.py events
+    uv run scripts/prepare_habitat_d4.py v0-names [--force]     # after the V1 naming run
 """
 import argparse
 import json
+import shutil
+import sys
 import time
 from collections import Counter
 from functools import partial
@@ -83,6 +88,19 @@ def stage_events(args):
     (d / "events_meta.json").write_text(json.dumps(meta, indent=2))
 
 
+def stage_v0_names(args):
+    pairs = [(args.labels_dir / f"names_{n}_V1_n2.jsonl", args.labels_dir / f"names_{n}_V0.jsonl") for n in SPLITS]
+    missing = [str(src) for src, _ in pairs if not src.is_file()]
+    if missing:
+        sys.exit(f"missing V1 names: {', '.join(missing)} — run naming_variants.sbatch first")
+    clash = [str(dst) for _, dst in pairs if dst.exists()]
+    if clash and not args.force:
+        sys.exit(f"refusing to overwrite {', '.join(clash)} (pass --force)")
+    for src, dst in pairs:
+        shutil.copyfile(src, dst)
+        print(f"{src.name} -> {dst.name} ({sum(1 for _ in dst.open())} rows)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -95,6 +113,10 @@ def main():
     e.add_argument("--limit", type=int, default=0, help="first N rows per split (smoke run)")
     e.add_argument("--out-dir", type=Path, default=OUT)
     e.set_defaults(fn=stage_events)
+    v = sub.add_parser("v0-names", help="names_{train,eval}_V0.jsonl = copy of the V1 (Gemma n2) names")
+    v.add_argument("--labels-dir", type=Path, default=LABELS)
+    v.add_argument("--force", action="store_true", help="overwrite existing V0 files")
+    v.set_defaults(fn=stage_v0_names)
     args = ap.parse_args()
     args.fn(args)
 

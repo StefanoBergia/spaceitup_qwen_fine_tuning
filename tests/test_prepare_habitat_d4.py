@@ -5,6 +5,7 @@ import sys
 from argparse import Namespace
 from pathlib import Path
 
+import pytest
 from conftest import write_sample
 
 _SPEC = importlib.util.spec_from_file_location(
@@ -58,3 +59,72 @@ def test_originals_only_restricts_both_splits(tmp_path, monkeypatch):
     out, _ = _run(tmp_path, monkeypatch, (_root(tmp_path), aug), originals_only=True)
     train = json.loads((out / "labelset_train.json").read_text())
     assert len(train) == 2
+
+
+# --- v0-names: the C1 chooser's per-object fallback is a copy of the V1 (Gemma n2) names ---
+
+def _v1(labels, split, n):
+    labels.mkdir(parents=True, exist_ok=True)
+    rows = [{"id": f"{split}:b{i}", "name": f"obj{i}", "passed": True} for i in range(n)]
+    (labels / f"names_{split}_V1_n2.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return rows
+
+
+def test_v0_names_copies_v1_rows_and_refuses_overwrite(tmp_path):
+    labels = tmp_path / "labels"
+    train, ev = _v1(labels, "train", 2), _v1(labels, "eval", 1)
+    prep.stage_v0_names(Namespace(labels_dir=labels, force=False))
+    for split, rows in (("train", train), ("eval", ev)):
+        got = [json.loads(l) for l in (labels / f"names_{split}_V0.jsonl").read_text().splitlines()]
+        assert got == rows
+    with pytest.raises(SystemExit) as exc:
+        prep.stage_v0_names(Namespace(labels_dir=labels, force=False))
+    assert exc.value.code not in (0, None)
+    prep.stage_v0_names(Namespace(labels_dir=labels, force=True))      # --force overwrites
+
+
+def test_v0_names_missing_v1_fails_without_writing(tmp_path):
+    labels = tmp_path / "labels"
+    _v1(labels, "train", 1)                                            # eval V1 absent
+    with pytest.raises(SystemExit):
+        prep.stage_v0_names(Namespace(labels_dir=labels, force=False))
+    assert not list(labels.glob("*_V0.jsonl"))
+
+
+def test_choose_rows_serve_as_compose_names():
+    from rover_vlm.descriptions import name_rows_split
+    named, rejected = name_rows_split([
+        {"id": "f:b1", "name": "sofa", "passed": True, "name_source": ["V2"]},
+        {"id": "f:b2", "name": None, "passed": False, "name_source": ["V0_fallback"]}])
+    assert named == {"f:b1": "sofa"} and rejected == {"f:b2"}
+
+
+# --- label_descriptions.sbatch: d4 round + compose-only C1 names (never sourced: it probes ports and serves) ---
+
+LAUNCHER = Path(__file__).resolve().parent.parent / "slurm" / "label_descriptions.sbatch"
+
+
+def _round_case():
+    return next(l for l in LAUNCHER.read_text().splitlines() if l.startswith('case "$ROUND" in'))
+
+
+def _check_round(value):
+    import subprocess
+    r = subprocess.run(["bash", "-c", f'ROUND={value}; {_round_case()}'], capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+
+def test_launcher_round_case_accepts_d4_rejects_others():
+    for ok in ("d1", "d2", "d3", "d4"):
+        assert _check_round(ok)[0] == 0
+    code, out = _check_round("d5")
+    assert code == 1 and "ROUND must be d1, d2, d3 or d4" in out
+
+
+def test_launcher_syntax_and_d4_c1_wiring():
+    import subprocess
+    assert subprocess.run(["bash", "-n", str(LAUNCHER)]).returncode == 0
+    text = LAUNCHER.read_text()
+    assert 'OUT="${OUT:-outputs/instr_labels_v3}"' in text
+    assert 'names_${split}_C1_n2.jsonl' in text or 'names_${s}_C1_n2.jsonl' in text
+    assert 'c1) SFX="_c1"' in text and 'desc_${tag}${SFX}_${ROUND}.jsonl' in text   # -> desc_gate_c1_d4.jsonl
