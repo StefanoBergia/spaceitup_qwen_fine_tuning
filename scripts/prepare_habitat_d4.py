@@ -1,25 +1,32 @@
 """d4 dataset stages (spec 2026-11-25-d4-dataset-training-design.md). CPU only, 4 single-threaded workers.
 
 rows: list every accepted route of the two-way frames (the generator clone's twoway_r030 trees) as labelset rows
-    in data/prepared_habitat_d4/labelset_{train,eval}.json (root split val -> eval). A root that does not exist yet
-    is skipped with a message. twoway_r030_aug/val is skipped by design (eval uses originals only).
+    in data/prepared_habitat_d4/labelset_{train,eval}.json (root split val -> eval), and the frames per root and
+    split in labelset_meta.json. A root that does not exist yet is skipped with a message. twoway_r030_aug/val is
+    skipped by design (eval uses originals only).
 v0-names: names_{train,eval}_V0.jsonl = a copy of names_{set}_V1_n2.jsonl (Gemma n2), the C1 chooser's per-object
     fallback (naming_variants.sbatch); refuses to overwrite a V0 file without --force.
-events: route events + objects to name for those rows (d2 stops), the same files as prepare_habitat_instr.py events.
+events: route events + objects to name for those rows (d2 stops), the same files as prepare_habitat_instr.py events;
+    events_meta.json records --limit and each labelset's row count.
 finalize: the d4 dataset in data/prepared_habitat_d4/ — train_d4.json (the d3 train records in d4 form + every two-way
     record, shuffled), eval_d4_pairs.json (two-way eval frames with both routes described), eval_d4_notext_twoway.json
     (one no-description record per two-way eval frame, ties flagged), eval_d4_d3_text.json / eval_d4_d3_notext.json
     (the d3 eval records, originals only, with the cut text / goal only) and meta_d4.json (every count, reason and
     check). Reads the compose rows desc_{train,eval}_c1_d4.jsonl from outputs/instr_labels_d4/ and the d3 records
-    from data/prepared_habitat_instr_v5/; stops when > 1% of the described routes have no compose row unless
-    --allow-missing (those routes then get no described record).
+    from data/prepared_habitat_instr_v5/. Stops, before writing anything, when
+    - the labelset misses frames on disk (labelset_meta.json vs each root's train split and the originals' val);
+      a yaw-copy root missing or short only with --originals-only (training without the yaw copies);
+    - the events do not cover the labelset (an events --limit run, a labelset of another size, labelset rows with
+      no events row) unless --allow-partial-events;
+    - > 1% of the described routes have no compose row unless --allow-missing (those routes get no described record).
 
     export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
     uv run scripts/prepare_habitat_d4.py rows [--originals-only]
-    uv run scripts/prepare_habitat_d4.py events --limit 200      # smoke run
+    uv run scripts/prepare_habitat_d4.py events --limit 200      # smoke run (finalize refuses it)
     uv run scripts/prepare_habitat_d4.py events
     uv run scripts/prepare_habitat_d4.py v0-names [--force]     # after the V1 naming run
-    uv run scripts/prepare_habitat_d4.py finalize [--allow-missing]   # after the compose job (ROUND=d4 NAMER=c1)
+    uv run scripts/prepare_habitat_d4.py finalize [--allow-missing] [--allow-partial-events] [--originals-only]
+                                                                  # after the compose job (ROUND=d4 NAMER=c1)
 """
 import argparse
 import json
@@ -44,15 +51,23 @@ LABELS = REPO_ROOT / "outputs" / "instr_labels_d4"
 D3_DIR = REPO_ROOT / "data" / "prepared_habitat_instr_v5"
 DESC_FILE = "desc_{split}_c1_d4.jsonl"             # compose rows (label_descriptions.sbatch ROUND=d4 NAMER=c1)
 SPLITS = {"train": "train", "eval": "val"}          # labelset name -> root split directory
+LABELSET_META = "labelset_meta.json"               # rows: frames per root/split + rows per labelset
 EVENT_WORKERS = 4
 V2_SEED = 7                                         # the train shuffle seed of prepare_habitat_instr.py
 MISSING_MAX = 0.01                                  # share of described routes allowed without a compose row
+
+
+def _root_key(root, split):
+    """The labelset_meta.json / meta_d4.json key of one root's split, e.g. "twoway_r030_aug/train"."""
+    return f"{Path(root).name}/{split}"
 
 
 def stage_rows(args):
     roots = TWOWAY_ROOTS[:1] if args.originals_only else TWOWAY_ROOTS
     args.out_dir.mkdir(parents=True, exist_ok=True)
     args.labels_dir.mkdir(parents=True, exist_ok=True)
+    meta = {"originals_only": bool(args.originals_only), "frames": {}, "rows": {},
+            "missing_roots": [str(r) for r in roots if not Path(r).is_dir()]}
     for name, split in SPLITS.items():
         rows = []
         for root in roots:
@@ -64,18 +79,22 @@ def stage_rows(args):
                 continue
             dirs = sorted(sample_dirs_by_id(Path(root) / split).values())
             print(f"{root.name}/{split}: {len(dirs)} frames")
+            meta["frames"][_root_key(root, split)] = len(dirs)
             rows += twoway_label_rows(dirs)
         out = args.out_dir / f"labelset_{name}.json"
         out.write_text(json.dumps(rows))
+        meta["rows"][name] = len(rows)
         print(f"{name}: {len(rows)} rows -> {out}")
+    (args.out_dir / LABELSET_META).write_text(json.dumps(meta, indent=2))   # finalize compares it with the disk
 
 
 def stage_events(args):
     d = args.out_dir
     d.mkdir(parents=True, exist_ok=True)
-    meta = {"schema": EVENTS_SCHEMA, "labelset_dir": str(d)}
+    meta = {"schema": EVENTS_SCHEMA, "labelset_dir": str(d), "limit": args.limit or None}   # finalize refuses a limit
     for name in SPLITS:
         recs = json.loads((d / f"labelset_{name}.json").read_text())
+        n_labelset = len(recs)
         if args.limit:
             recs = recs[: args.limit]
         t0 = time.time()
@@ -87,7 +106,7 @@ def stage_events(args):
         ok = [r for r in rows if r["reason"] is None]
         pairs = Counter(r["pair_id"] for r in ok if r["pair_id"])
         meta[name] = {
-            "records": len(rows), "described": len(ok),
+            "labelset_rows": n_labelset, "records": len(rows), "described": len(ok),
             "reasons": dict(Counter(r["reason"] for r in rows if r["reason"])),
             "events_per_route": dict(sorted(Counter(len(r["events"]) for r in ok).items())),
             "event_types": dict(Counter(e["type"] for r in ok for e in r["events"])),
@@ -120,11 +139,80 @@ def _jsonl(path):
     return [json.loads(x) for x in Path(path).read_text().splitlines() if x.strip()]
 
 
-def _twoway_texts(name, args):
+def check_labelset_roots(args, labelsets):
+    """Refuse a labelset that misses frames on disk (finding 2): `rows` ran before a root was complete, or with
+    --originals-only. Compares the frames `rows` recorded per root and split (labelset_meta.json) with the disk now:
+    each TWOWAY_ROOT's train split and the originals' val split (twoway_r030_aug/val is never listed, ruling R5).
+    A root split with no frames on disk counts as a mismatch too (no yaw copies yet = training without them). The
+    originals must always match; a yaw-copy root may differ only with --originals-only. Returns
+    {"frames": {key: {"labelset", "on_disk"}}, "originals_only", "mismatch": [keys]} for meta_d4.json."""
+    path = args.out_dir / LABELSET_META
+    if not path.is_file():
+        raise SystemExit(f"no {path} (`rows` writes the frames per root and split there) — rerun `rows`, then "
+                         "the stages after it")
+    lm = json.loads(path.read_text())
+    for name, rows in labelsets.items():
+        if lm["rows"].get(name) != len(rows):
+            raise SystemExit(f"labelset_{name}.json has {len(rows)} rows but {path.name} records "
+                             f"{lm['rows'].get(name)}: the labelset changed after `rows` — rerun `rows`, then the "
+                             "stages after it")
+    frames, hard, soft = {}, [], []
+    for i, root in enumerate(TWOWAY_ROOTS):
+        for split in ("train", "val") if i == 0 else ("train",):
+            key, d = _root_key(root, split), Path(root) / split
+            disk = len(sample_dirs_by_id(d)) if d.is_dir() else 0
+            frames[key] = {"labelset": lm["frames"].get(key, 0), "on_disk": disk}
+            if frames[key]["labelset"] != disk or not disk:
+                (hard if i == 0 else soft).append(key)
+    table = "; ".join(f"{k}: labelset {v['labelset']}, on disk {v['on_disk']}" for k, v in frames.items())
+    if hard:
+        raise SystemExit(f"the labelset does not hold every original frame ({', '.join(hard)}) [{table}] — rerun "
+                         "`rows`, then events, naming, choose, compose and finalize")
+    if soft and not args.originals_only:
+        raise SystemExit(f"the labelset does not hold the yaw copies ({', '.join(soft)}) [{table}] — once "
+                         "twoway_r030_aug is complete rerun `rows` and the stages after it, or pass --originals-only "
+                         "to train without the yaw copies")
+    if soft:
+        print(f"--originals-only: building without the yaw copies [{table}]")
+    elif args.originals_only:
+        print(f"--originals-only passed, but the labelset holds every root's frames [{table}]")
+    return {"frames": frames, "originals_only": bool(args.originals_only), "mismatch": soft}
+
+
+def check_events(args, labelsets):
+    """Refuse events files that do not cover the labelset (finding 1b): events_meta.json missing, an events run
+    with --limit (the smoke run), or one made on a labelset of another size. --allow-partial-events turns the
+    refusal into warnings. Returns {"limit", "labelset_rows", "problems"} for meta_d4.json."""
+    path = args.out_dir / "events_meta.json"
+    em = json.loads(path.read_text()) if path.is_file() else None
+    problems = []
+    if em is None:
+        problems.append(f"no {path}")
+    else:
+        if em.get("limit"):
+            problems.append(f"events ran with --limit {em['limit']} (a smoke run)")
+        for name, rows in labelsets.items():
+            got = (em.get(name) or {}).get("labelset_rows")
+            if got is None:
+                problems.append(f"{name}: events_meta.json records no labelset_rows (an events run older than "
+                                "this check)")
+            elif got != len(rows):
+                problems.append(f"{name}: events ran on {got} labelset rows, labelset_{name}.json has {len(rows)}")
+    if problems and not args.allow_partial_events:
+        raise SystemExit("the events files do not cover the labelset: " + "; ".join(problems)
+                         + " — rerun `events` (no --limit), or pass --allow-partial-events")
+    for p in problems:
+        print(f"WARNING (--allow-partial-events): {p}")
+    em = em or {}
+    return {"limit": em.get("limit"), "labelset_rows": {n: (em.get(n) or {}).get("labelset_rows") for n in labelsets},
+            "problems": problems}
+
+
+def _twoway_texts(name, labelset, args):
     """{sample_id: (sample_dir, {candidate index: (text, desc_check)})} for one split's frames in labelset order,
-    {route id: instruction_source} and the per-route outcome Counter (cut / kept / why there is no text)."""
+    {route id: instruction_source} and the per-route outcome Counter (cut / kept / why there is no text; a labelset
+    row with no events row is "no_events_row")."""
     d = args.out_dir
-    labelset = json.loads((d / f"labelset_{name}.json").read_text())
     events = {r["id"]: r for r in _jsonl(d / f"events_{name}.jsonl")}
     objects = {o["object_id"]: o for o in _jsonl(d / f"objects_{name}.jsonl")}
     path = args.labels_dir / DESC_FILE.format(split=name)
@@ -162,10 +250,18 @@ def stage_finalize(args):
     d = args.out_dir
     meta = {"inputs": {"labels_dir": str(args.labels_dir), "d3_dir": str(args.d3_dir), "out_dir": str(d)},
             "twoway": {}, "d3": {}}
+    labelsets = {name: json.loads((d / f"labelset_{name}.json").read_text()) for name in SPLITS}
+    # the input checks, each before anything is written: labelset vs disk, events vs labelset, compose rows
+    meta["labelset"] = check_labelset_roots(args, labelsets)
+    meta["events"] = check_events(args, labelsets)
     texts = {}
-    for name in SPLITS:                     # every split's compose rows checked before anything is written
-        frames, sources, routes = texts[name] = _twoway_texts(name, args)
-        described = sum(routes.values()) - routes["not_described"]
+    for name in SPLITS:
+        frames, sources, routes = texts[name] = _twoway_texts(name, labelsets[name], args)
+        if routes["no_events_row"] and not args.allow_partial_events:
+            raise SystemExit(f"{name}: {routes['no_events_row']} of {len(labelsets[name])} labelset rows have no "
+                             "events row (a partial or stale events run) — rerun `events`, or pass "
+                             "--allow-partial-events")
+        described = sum(routes.values()) - routes["not_described"] - routes["no_events_row"]
         if routes["unlabelled"] > MISSING_MAX * max(1, described) and not args.allow_missing:
             raise SystemExit(f"{name}: {routes['unlabelled']} of {described} described two-way routes have no "
                              f"compose row (> {MISSING_MAX:.0%}) — finish slurm/label_descriptions.sbatch "
@@ -266,6 +362,11 @@ def main():
     f.add_argument("--d3-dir", type=Path, default=D3_DIR, help="train_desc.json + eval_desc_entry.json (d3)")
     f.add_argument("--allow-missing", action="store_true",
                    help="go on when > 1%% of the described routes have no compose row")
+    f.add_argument("--allow-partial-events", action="store_true",
+                   help="go on when the events files do not cover the labelset (an events --limit run, a labelset "
+                        "rebuilt after events, labelset rows with no events row); those routes get no text")
+    f.add_argument("--originals-only", action="store_true",
+                   help="go on when the labelset lacks the yaw copies on disk (or none exist yet): train without them")
     f.set_defaults(fn=stage_finalize)
     args = ap.parse_args()
     args.fn(args)

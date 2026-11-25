@@ -22,15 +22,19 @@ RADIUS_D3 = 0.5          # rover radius (m) of the d3 data
 
 def cut_stop_clause(text):
     """(text without its final stop clause and the connector before it, None), or (None, reason): "no_stop_word",
-    "only_stop_clause" (nothing before the stop clause)."""
+    "only_stop_clause" (nothing before the stop clause), "no_connector" (no connector right before the last stop
+    word, e.g. "..., then carefully stop ..." -- the span descriptions._replace_final_clause refuses too; keeping the
+    head would leave "..., then carefully.")."""
     stops = list(_STOP.finditer(text or ""))
     if not stops:
         return None, "no_stop_word"
     before = text[: stops[-1].start()]
-    c = _CONNECTOR.search(before)
-    head = (before[: c.start()] if c else before).strip(" ,;")
-    if not head:
+    if not before.strip(" ,;"):
         return None, "only_stop_clause"
+    c = _CONNECTOR.search(before)
+    head = before[: c.start()].strip(" ,;") if c else ""
+    if not head:
+        return None, "no_connector"
     return head + ".", None
 
 
@@ -149,25 +153,38 @@ def ending_type(stop):
     return t if t in ("behind", "turn") else "stop"
 
 
-def twoway_text(ev, row, objects):
-    """(final text, desc_check, "cut" | "kept") for one two-way route, or (None, None, reason). The compose row's
-    description if it passed, cut to d4 form (d4_text by the events' stop), then re-checked against the events
-    (ruling R2 = d2_rejects on the final text: the turn rules always, the ending rules on a behind/turn ending; a
-    cut in-view stop clause is gone, so nothing in it can reject). Reasons: "not_described" (no events row, or the
-    events stage dropped the route), "unlabelled" (no compose row), "rejected" (the compose job's own rejects),
-    "emptied" (the text was nothing but its stop clause), "recheck_failed"."""
-    if ev is None or ev.get("reason") is not None:
-        return None, None, "not_described"
+def twoway_final_text(ev, row):
+    """(final text, "cut" | "kept") for one two-way route, or (None, reason): the text the model will see. The
+    compose row's description if it passed, cut to d4 form (d4_text by the events' stop), then re-checked against
+    the events (ruling R2 = d2_rejects on the final text: the turn rules always, the ending rules on a behind/turn
+    ending; a cut in-view stop clause is gone, so nothing in it can reject). Reasons: "no_events_row" (the events
+    files do not cover this labelset row: a partial or stale events run), "not_described" (the events stage dropped
+    the route), "unlabelled" (no compose row), "rejected" (the compose job's own rejects), "emptied" (no cuttable
+    stop clause: nothing before it, or no connector), "recheck_failed". finalize (twoway_text) and the d4 audit page
+    both call this."""
+    if ev is None:
+        return None, "no_events_row"
+    if ev.get("reason") is not None:
+        return None, "not_described"
     if row is None:
-        return None, None, "unlabelled"
+        return None, "unlabelled"
     if not row.get("passed") or not row.get("description"):
-        return None, None, "rejected"
+        return None, "rejected"
     text, outcome = d4_text(row["description"], ending_type(ev["stop"]))
     if text is None:
-        return None, None, outcome
+        return None, outcome
     if d2_rejects(text, ev):
-        return None, None, "recheck_failed"
-    return text, d4_check(desc_check(ev, objects)), outcome
+        return None, "recheck_failed"
+    return text, outcome
+
+
+def twoway_text(ev, row, objects):
+    """(final text, desc_check, "cut" | "kept") for one two-way route, or (None, None, reason): twoway_final_text
+    plus the route's desc_check (through d4_check)."""
+    text, why = twoway_final_text(ev, row)
+    if text is None:
+        return None, None, why
+    return text, d4_check(desc_check(ev, objects)), why
 
 
 def _same_text(a, b):

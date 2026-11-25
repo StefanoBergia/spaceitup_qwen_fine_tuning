@@ -52,7 +52,8 @@ Gate >= 90% of pairs true.
     uv run scripts/audit_instruction_labels.py --mode steer --n 50     # -> outputs/steer_audit.html
 
 --mode d4 (the d4 compose gate, 2026-11-25): (a) 40 two-way frames whose two routes both passed, the two routes as tiles
-side by side with the CUT text (rover_vlm.d4.d4_text) under each, marks OK / wrong side / wrong name / unsure per route,
+side by side with the FINAL text under each (rover_vlm.d4.twoway_final_text, as finalize: the cut plus the R2 re-check;
+a text finalize drops shows as dropped), marks OK / wrong side / wrong name / unsure per route,
 gate >= 90% OK; (b) 30 d3 texts that end in an in-view stop, shown before -> after the cut, marks reads fine / broken,
 gate >= 95% reads fine. Same marks collection and doc ids as --mode d1.
     uv run scripts/audit_instruction_labels.py --mode d4 \
@@ -833,6 +834,7 @@ VERDICTS["d4_text"] = [
 ]
 D4_GATES = {"route": 0.90, "text": 0.95}
 D4_NO_TEXT = "(no description \u2014 goes to the no-description pool)"
+D4_DROPPED = "(dropped by finalize's re-check \u2014 no described record; the frame keeps its no-description record)"
 
 
 def d4_audit_sample(desc_rows, events_rows, n_frames=40, seed=0):
@@ -848,13 +850,17 @@ def d4_audit_sample(desc_rows, events_rows, n_frames=40, seed=0):
     return [tuple(sorted(frames[k], key=lambda r: r["id"])) for k in picked]
 
 
-def d4_cut(text, ev_row):
-    """(text the model will see, or None when the cut empties it) for a passed two-way text."""
-    return d4.d4_text(text, d4.ending_type(ev_row["stop"]))[0]
+def d4_cut(row, ev_row):
+    """(text the model will see, None) for a passed two-way compose row, or (None, why): "emptied" (the cut leaves
+    nothing) or "recheck_failed" (finalize's R2 re-check drops it). The same function finalize builds from
+    (rover_vlm.d4.twoway_final_text), so the page never shows a text the dataset drops."""
+    text, why = d4.twoway_final_text(ev_row, row)
+    return (text, None) if text is not None else (None, why)
 
 
 def d4_route_items(pair, ev, objects):
-    """The two route items of one frame: tiles drawn like --mode d3, the cut text as the caption."""
+    """The two route items of one frame: tiles drawn like --mode d3, the final text (cut + re-checked) as the
+    caption; a text finalize drops is shown as dropped (item "dropped" = why, None when kept)."""
     items = []
     for slot, row in enumerate(pair):
         e = ev[row["id"]]
@@ -863,11 +869,16 @@ def d4_route_items(pair, ev, objects):
         if rec is None:
             return []
         rec["id"] = row["id"]
-        cut = d4_cut(row["description"], e)
-        it = events_item(rec, e, objects, text=cut or D4_NO_TEXT, dashed=True)
+        cut, dropped = d4_cut(row, e)
+        shown = cut or (D4_DROPPED if dropped == "recheck_failed" else D4_NO_TEXT)
+        it = events_item(rec, e, objects, text=shown, dashed=True)
+        src = f"two-way frame {row.get('pair_id')} \u00b7 text from {row['instruction_source']}"
+        if dropped == "recheck_failed":
+            src += f" \u00b7 dropped by the re-check (turn / ending rules): {row['description']}"
+        elif cut != row["description"]:
+            src += f" \u00b7 cut from: {row['description']}"
         it.update(group="route", slot=slot, partner=pair[1 - slot]["id"], verdicts=VERDICTS["d4"],
-                  panel=it["instruction"], caption=f"two-way frame {row.get('pair_id')} \u00b7 text from {row['instruction_source']}"
-                  + (f" \u00b7 cut from: {row['description']}" if cut != row["description"] else ""))
+                  panel=it["instruction"], caption=src, dropped=dropped)
         items.append(it)
     return items
 
@@ -907,10 +918,12 @@ def d4_main(args):
     assert len(ids) == len(set(ids)), "route and text item ids collide: marks are keyed by id"
     n_passed = sum(bool(r.get("passed")) for r in desc)
     pop = {"rows": len(desc), "passed": n_passed, "frames_both_passed": len(pairs), "frames_skipped": skipped,
+           "routes_dropped": dict(Counter(i["dropped"] for i in route_items if i["dropped"])),
            "no_text_after_cut": sum(not i["after"] for i in text_items)}
     title = "d4 Label Audit"
     sub = ("(a) Each frame shows its two routes side by side (magenta route, orange numbered steps, green stop object); "
-           "under each tile is the text the model will see after the stop clause is cut. Mark the highlighted route: is the text true of it? "
+           "under each tile is the text the model will see after the stop clause is cut and the text is re-checked (a text the re-check drops says so). "
+           "Mark the highlighted route: is the text true of it? "
            f"Gate: at least {D4_GATES['route']:.0%} OK. (b) Text-only items show a d3 text before and after the cut: does the cut text read fine? "
            f"Gate: at least {D4_GATES['text']:.0%} reads fine. Scoring happens later from the marks.")
     payload = {"items": items, "population": pop, "seed": args.seed, "mode": "d4", "verdicts": VERDICTS["d4"] + VERDICTS["d4_text"],

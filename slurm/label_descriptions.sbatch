@@ -223,7 +223,7 @@ if [ "$STAGE" = "gate" ]; then
         *)     name_stage "$GATE_SPLIT" gate --limit 300
                compose_stage "$GATE_SPLIT" gate --limit 300 --gate ;;
     esac
-    echo "gate labelled — audit it, then: $([ "$NAMER" != cosmos ] && echo "NAMER=$NAMER ")STAGE=full sbatch slurm/label_descriptions.sbatch"
+    echo "gate labelled — audit it, then: ROUND=$ROUND DATA=$D OUT=$OUT $([ "$NAMER" != cosmos ] && echo "NAMER=$NAMER ")STAGE=full sbatch slurm/label_descriptions.sbatch"
     exit 0
 fi
 case "$NAMER" in

@@ -122,6 +122,20 @@ def test_launcher_round_case_accepts_d4_rejects_others():
     assert code == 1 and "ROUND must be d1, d2, d3 or d4" in out
 
 
+def test_launcher_gate_echo_prints_the_full_resubmit_line():
+    # run as printed, the old line (no ROUND / DATA / OUT) composed d1 routes into outputs/instr_labels_v3
+    import subprocess
+    line = next(l.strip() for l in LAUNCHER.read_text().splitlines() if "gate labelled" in l)
+    def echo(env):
+        return subprocess.run(["bash", "-c", f"{env}; {line}"], capture_output=True, text=True).stdout.strip()
+    out = echo("ROUND=d4 D=data/prepared_habitat_d4 OUT=outputs/instr_labels_d4 NAMER=c1")
+    assert out.endswith("ROUND=d4 DATA=data/prepared_habitat_d4 OUT=outputs/instr_labels_d4 NAMER=c1 "
+                        "STAGE=full sbatch slurm/label_descriptions.sbatch"), out
+    out = echo("ROUND=d1 D=data/prepared_habitat_instr_v2 OUT=outputs/instr_labels_v3 NAMER=cosmos")
+    assert out.endswith("ROUND=d1 DATA=data/prepared_habitat_instr_v2 OUT=outputs/instr_labels_v3 "
+                        "STAGE=full sbatch slurm/label_descriptions.sbatch"), out
+
+
 def test_launcher_syntax_and_d4_c1_wiring():
     import subprocess
     assert subprocess.run(["bash", "-n", str(LAUNCHER)]).returncode == 0
@@ -179,11 +193,14 @@ def _write_jsonl(path, rows):
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
 
 
-def _finalize_inputs(tmp_path, compose=True):
+def _finalize_inputs(tmp_path, monkeypatch, compose=True, aug_in_labelset=True):
     """2 train frames (scene_a: an original + its yaw copy, whose route 1 the compose job rejected) and 2 eval frames
     (scene_b: an original + a yaw copy that slipped into the labelset); a v5 dir with 1 d3 train record (scene_c)
-    and 3 d3 eval records (scene_d: a labelled route, its opposite, a yaw copy)."""
+    and 3 d3 eval records (scene_d: a labelled route, its opposite, a yaw copy). TWOWAY_ROOTS -> the two tmp roots;
+    labelset_meta.json and events_meta.json as complete rows and events runs write them. aug_in_labelset=False: the
+    train labelset as `rows` lists it before twoway_r030_aug exists (originals only), the yaw copy still on disk."""
     root, aug_root = tmp_path / "twoway_r030", tmp_path / "twoway_r030_aug"
+    monkeypatch.setattr(prep, "TWOWAY_ROOTS", (root, aug_root))
     aug = lambda parent: {"parent_sample_id": parent, "yaw_deg": 12.0}         # noqa: E731
     dirs = {"train": [_frame(root / "train/scene_a/samples/scene_a_t000", "scene_a", (6.4, 6.0)),
                       _frame(aug_root / "train/scene_a/samples/scene_a_t000_y1", "scene_a", (6.4, 6.0),
@@ -191,10 +208,16 @@ def _finalize_inputs(tmp_path, compose=True):
             "eval": [_frame(root / "val/scene_b/samples/scene_b_t000", "scene_b", (6.0, 6.5)),
                      _frame(aug_root / "val/scene_b/samples/scene_b_t000_y1", "scene_b", (6.0, 6.5),
                             aug("scene_b_t000"))]}
+    frames = {"twoway_r030/train": 1, "twoway_r030/val": 1, "twoway_r030_aug/train": 1}
+    if not aug_in_labelset:
+        dirs["train"] = dirs["train"][:1]
+        del frames["twoway_r030_aug/train"]
     out, labels, v5 = tmp_path / "out", tmp_path / "labels", tmp_path / "v5"
     out.mkdir()
+    n_rows = {}
     for split, sds in dirs.items():
         rows = d4.twoway_label_rows(sds)
+        n_rows[split] = len(rows)
         (out / f"labelset_{split}.json").write_text(json.dumps(rows))
         _write_jsonl(out / f"events_{split}.jsonl", [_event(r) for r in rows])
         _write_jsonl(out / f"objects_{split}.jsonl",
@@ -205,20 +228,25 @@ def _finalize_inputs(tmp_path, compose=True):
                  "passed": r["id"] != "scene_a_t000_y1_r1", "instruction_source": "cosmos", "rejects": [],
                  "description": LEFT_TEXT if r["habitat_meta"]["candidate_index"] == 0 else RIGHT_TEXT}
                 for r in rows])
+    (out / "labelset_meta.json").write_text(json.dumps(
+        {"originals_only": not aug_in_labelset, "frames": frames, "rows": n_rows, "missing_roots": []}))
+    (out / "events_meta.json").write_text(json.dumps(
+        {"schema": "d2-endings", "limit": None, **{s: {"labelset_rows": n} for s, n in n_rows.items()}}))
     v5.mkdir()
     (v5 / "train_desc.json").write_text(json.dumps([_d3("scene_c_c000_R", "scene_c")]))
     (v5 / "eval_desc_entry.json").write_text(json.dumps([
         _d3("scene_d_c000_R", "scene_d"), _d3("scene_d_c000_L", "scene_d", kind="opposite"),
         _d3("scene_d_c000_y1_R", "scene_d", parent="scene_d_c000")]))
-    return Namespace(out_dir=out, labels_dir=labels, d3_dir=v5, allow_missing=False)
+    return Namespace(out_dir=out, labels_dir=labels, d3_dir=v5, allow_missing=False, allow_partial_events=False,
+                     originals_only=False)
 
 
 def _load(args, stem):
     return json.loads((args.out_dir / f"{stem}.json").read_text())
 
 
-def test_finalize_writes_all_files_and_eval_has_no_yaw(tmp_path):
-    args = _finalize_inputs(tmp_path)
+def test_finalize_writes_all_files_and_eval_has_no_yaw(tmp_path, monkeypatch):
+    args = _finalize_inputs(tmp_path, monkeypatch)
     prep.stage_finalize(args)
     written = {p.name for p in args.out_dir.glob("*d4*.json")}
     assert written == {"train_d4.json", "meta_d4.json", *(f"{f}.json" for f in EVAL_FILES)}
@@ -263,10 +291,16 @@ def test_finalize_writes_all_files_and_eval_has_no_yaw(tmp_path):
     assert sum(meta["d3"]["train"]["reasons"].values()) == 1
     assert meta["checks"] == {"no_conflicts": True, "pairs_differ_only_in_text": True, "scene_disjoint": True,
                               "eval_originals_only": True}
+    # per-root frame counts: the labelset holds every root's frames (twoway_r030_aug/val is never compared, R5)
+    assert meta["labelset"]["frames"] == {"twoway_r030/train": {"labelset": 1, "on_disk": 1},
+                                          "twoway_r030/val": {"labelset": 1, "on_disk": 1},
+                                          "twoway_r030_aug/train": {"labelset": 1, "on_disk": 1}}
+    assert meta["labelset"]["originals_only"] is False and meta["labelset"]["mismatch"] == []
+    assert meta["events"] == {"limit": None, "labelset_rows": {"train": 4, "eval": 4}, "problems": []}
 
 
-def test_finalize_missing_compose_rows_need_allow_missing(tmp_path, capsys):
-    args = _finalize_inputs(tmp_path, compose=False)
+def test_finalize_missing_compose_rows_need_allow_missing(tmp_path, monkeypatch):
+    args = _finalize_inputs(tmp_path, monkeypatch, compose=False)
     with pytest.raises(SystemExit) as exc:
         prep.stage_finalize(args)
     assert "--allow-missing" in str(exc.value) and not (args.out_dir / "train_d4.json").exists()
@@ -274,6 +308,156 @@ def test_finalize_missing_compose_rows_need_allow_missing(tmp_path, capsys):
     prep.stage_finalize(args)
     assert _load(args, "eval_d4_pairs") == [] and len(_load(args, "eval_d4_notext_twoway")) == 1
     assert _load(args, "meta_d4")["twoway"]["train"]["routes"] == {"unlabelled": 4}
+
+
+# --- finalize guards: partial / smoke events (finding 1) and a labelset without the yaw copies (finding 2) ---
+
+class _SerialPool:
+    """multiprocessing.Pool stand-in: map in this process (the fake event_row is a lambda)."""
+    def __init__(self, n):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def map(self, fn, it, chunksize=1):
+        return list(map(fn, it))
+
+
+def test_events_stage_records_limit_and_labelset_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(prep, "Pool", _SerialPool)
+    monkeypatch.setattr(prep, "event_row", lambda rec, stops: {
+        "id": rec["id"], "reason": None, "events": [], "stop": {"type": "distance"}, "pair_id": "p", "objects": {}})
+    d = tmp_path / "d4"
+    d.mkdir()
+    for name, n in (("train", 5), ("eval", 3)):
+        (d / f"labelset_{name}.json").write_text(json.dumps([{"id": f"{name}{i}"} for i in range(n)]))
+    prep.stage_events(Namespace(out_dir=d, limit=2))
+    meta = json.loads((d / "events_meta.json").read_text())
+    assert meta["limit"] == 2 and meta["train"]["labelset_rows"] == 5 and meta["eval"]["labelset_rows"] == 3
+    assert meta["train"]["records"] == 2
+    prep.stage_events(Namespace(out_dir=d, limit=0))
+    meta = json.loads((d / "events_meta.json").read_text())
+    assert meta["limit"] is None and meta["train"]["records"] == meta["train"]["labelset_rows"] == 5
+
+
+def _refused(args, *words):
+    with pytest.raises(SystemExit) as exc:
+        prep.stage_finalize(args)
+    msg = str(exc.value)
+    assert all(w in msg for w in words), msg
+    assert not (args.out_dir / "train_d4.json").exists() and not (args.out_dir / "meta_d4.json").exists()
+    return msg
+
+
+def _events_meta(args, **kw):
+    p = args.out_dir / "events_meta.json"
+    m = json.loads(p.read_text())
+    m.update(kw)
+    p.write_text(json.dumps(m))
+
+
+def test_finalize_refuses_smoke_or_stale_events(tmp_path, monkeypatch):
+    args = _finalize_inputs(tmp_path, monkeypatch)
+    _events_meta(args, limit=200)                                          # events --limit 200 (the smoke run)
+    _refused(args, "--limit 200", "--allow-partial-events")
+    _events_meta(args, limit=None, train={"records": 4})                   # a meta written before the guard existed
+    _refused(args, "train", "labelset_rows", "--allow-partial-events")
+    _events_meta(args, train={"labelset_rows": 3})                         # labelset rebuilt after the events run
+    _refused(args, "train", "3", "4", "--allow-partial-events")
+    (args.out_dir / "events_meta.json").unlink()
+    _refused(args, "events_meta.json", "--allow-partial-events")
+
+
+def test_finalize_allow_partial_events_records_the_problems(tmp_path, monkeypatch):
+    args = _finalize_inputs(tmp_path, monkeypatch)
+    _events_meta(args, limit=200)
+    args.allow_partial_events = True
+    prep.stage_finalize(args)
+    assert _load(args, "meta_d4")["events"]["limit"] == 200
+    assert any("--limit 200" in p for p in _load(args, "meta_d4")["events"]["problems"])
+
+
+def test_finalize_refuses_labelset_rows_without_an_events_row(tmp_path, monkeypatch):
+    args = _finalize_inputs(tmp_path, monkeypatch)
+    ev = (args.out_dir / "events_train.jsonl").read_text().splitlines()
+    (args.out_dir / "events_train.jsonl").write_text("\n".join(ev[:2]) + "\n")     # 2 of the 4 routes
+    args.allow_missing = True                                                       # not the flag for this
+    _refused(args, "train", "2 of 4", "no events row", "--allow-partial-events")
+    args.allow_partial_events = True
+    prep.stage_finalize(args)
+    routes = _load(args, "meta_d4")["twoway"]["train"]["routes"]
+    assert routes["no_events_row"] == 2 and "not_described" not in routes
+
+
+def test_rows_records_frames_per_root_and_split(tmp_path, monkeypatch):
+    aug = tmp_path / "twoway_r030_aug"
+    write_sample(aug / "train" / "scene_a" / "samples" / "scene_a_t000_y1", **UV)
+    write_sample(aug / "train" / "scene_a" / "samples" / "scene_a_t000_y2", **UV)
+    write_sample(aug / "val" / "scene_b" / "samples" / "scene_b_t000_y1", **UV)
+    out, _ = _run(tmp_path, monkeypatch, (_root(tmp_path), aug, tmp_path / "absent"))
+    m = json.loads((out / "labelset_meta.json").read_text())
+    assert m["frames"] == {"twoway_r030/train": 1, "twoway_r030/val": 1, "twoway_r030_aug/train": 2}
+    assert m["rows"] == {"train": 6, "eval": 2} and m["originals_only"] is False
+    assert m["missing_roots"] == [str(tmp_path / "absent")]
+
+
+def test_labelset_from_rows_passes_the_root_check_and_originals_only_needs_the_flag(tmp_path, monkeypatch):
+    aug = tmp_path / "twoway_r030_aug"
+    write_sample(aug / "train" / "scene_a" / "samples" / "scene_a_t000_y1", **UV)
+    roots = (_root(tmp_path), aug)
+    out, labels = _run(tmp_path, monkeypatch, roots)
+    args = Namespace(out_dir=out, labels_dir=labels, originals_only=False)
+    labelsets = {n: json.loads((out / f"labelset_{n}.json").read_text()) for n in ("train", "eval")}
+    got = prep.check_labelset_roots(args, labelsets)
+    assert got["mismatch"] == [] and got["frames"]["twoway_r030_aug/train"] == {"labelset": 1, "on_disk": 1}
+    out, labels = _run(tmp_path, monkeypatch, roots, originals_only=True)       # rows --originals-only
+    labelsets = {n: json.loads((out / f"labelset_{n}.json").read_text()) for n in ("train", "eval")}
+    with pytest.raises(SystemExit, match="twoway_r030_aug/train.*--originals-only"):
+        prep.check_labelset_roots(args, labelsets)
+    args.originals_only = True
+    assert prep.check_labelset_roots(args, labelsets)["mismatch"] == ["twoway_r030_aug/train"]
+
+
+def test_finalize_refuses_a_labelset_without_the_yaw_copies(tmp_path, monkeypatch):
+    args = _finalize_inputs(tmp_path, monkeypatch, aug_in_labelset=False)
+    msg = _refused(args, "twoway_r030_aug/train", "--originals-only")
+    assert "0" in msg and "1" in msg                                                # labelset 0, on disk 1
+    args.originals_only = True
+    prep.stage_finalize(args)
+    meta = _load(args, "meta_d4")
+    assert meta["labelset"]["frames"]["twoway_r030_aug/train"] == {"labelset": 0, "on_disk": 1}
+    assert meta["labelset"]["originals_only"] is True and meta["labelset"]["mismatch"] == ["twoway_r030_aug/train"]
+    assert not [r for r in _load(args, "train_d4") if r["habitat_meta"].get("source") == "twoway_aug"]
+
+
+def test_finalize_refuses_when_no_yaw_copies_exist_yet(tmp_path, monkeypatch):
+    # today: twoway_r030_aug does not exist, so `rows` gives originals only -- training without them needs the flag
+    args = _finalize_inputs(tmp_path, monkeypatch, aug_in_labelset=False)
+    monkeypatch.setattr(prep, "TWOWAY_ROOTS", (tmp_path / "twoway_r030", tmp_path / "not_there_yet"))
+    _refused(args, "not_there_yet/train", "--originals-only")
+    args.originals_only = True
+    prep.stage_finalize(args)
+
+
+def test_finalize_refuses_missing_original_frames_even_with_originals_only(tmp_path, monkeypatch):
+    args = _finalize_inputs(tmp_path, monkeypatch)
+    _frame(tmp_path / "twoway_r030/train/scene_a/samples/scene_a_t001", "scene_a", (6.4, 6.0))   # rendered after rows
+    args.originals_only = True
+    _refused(args, "twoway_r030/train", "rerun")
+
+
+def test_finalize_refuses_without_or_with_a_stale_labelset_meta(tmp_path, monkeypatch):
+    args = _finalize_inputs(tmp_path, monkeypatch)
+    p = args.out_dir / "labelset_meta.json"
+    m = json.loads(p.read_text())
+    p.write_text(json.dumps({**m, "rows": {"train": 2, "eval": 4}}))               # labelset rewritten after rows
+    _refused(args, "labelset_train.json", "rerun")
+    p.rename(args.out_dir / "labelset_meta.old")
+    _refused(args, "labelset_meta.json", "rerun")
 
 
 # --- the d4 label-audit page (scripts/audit_instruction_labels.py --mode d4) ---------------------------------------
@@ -361,7 +545,12 @@ def test_d4_mode_builds_the_page_end_to_end(tmp_path, monkeypatch):
     by_id = {i["id"]: i for i in routes}
     assert by_id["f000_r0"]["instruction"] == audit.D4_NO_TEXT           # emptied by the cut: still shown, still markable
     assert by_id["f001_r0"]["instruction"] == "Go left of the sofa."     # the stop clause is cut
-    assert by_id["f001_r1"]["instruction"] == "Go left of the sofa, then stop just past the lamp."   # behind ending kept
+    # a behind ending keeps its text, and finalize's re-check (R2: ending_rejects) drops one that says "stop":
+    # the page shows it as dropped, not as a text the model will see
+    assert by_id["f001_r1"]["instruction"] == audit.D4_DROPPED and by_id["f001_r1"]["dropped"] == "recheck_failed"
+    assert "Go left of the sofa, then stop just past the lamp." in by_id["f001_r1"]["caption"]
+    assert by_id["f001_r0"]["dropped"] is None and by_id["f000_r0"]["dropped"] == "emptied"
+    assert payload["population"]["routes_dropped"] == {"emptied": 1, "recheck_failed": 3}
     assert by_id["f001_r0"]["partner"] == "f001_r1" and by_id["f001_r0"]["img"].startswith("data:image/jpeg")
     assert [v["v"] for v in by_id["f001_r0"]["verdicts"]] == ["ok", "side", "name", "unsure"]
     assert [v["v"] for v in texts[0]["verdicts"]] == ["fine", "broken"] and all(t["before"] for t in texts)

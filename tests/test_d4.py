@@ -6,7 +6,7 @@ import pytest
 
 from conftest import write_sample
 from rover_vlm import d4
-from rover_vlm.habitat_data import endpoints_prompt, instruction_endpoints_prompt
+from rover_vlm.habitat_data import build_record, endpoints_prompt, instruction_endpoints_prompt
 
 PATH = [[1.0, 0.943, 1], [0.8, 0.7, 1], [0.739, 0.613, 0]]
 CHK = {"pose_xz": [0.0, 0.0], "heading_xz": [0.0, 1.0], "goal_xz": [0.0, 5.0], "events": [], "ending": {"type": "none"}}
@@ -57,6 +57,14 @@ def test_cut_drops_final_stop_clause_and_connector():
 def test_cut_reasons():
     assert d4.cut_stop_clause("Go left of the sofa.") == (None, "no_stop_word")
     assert d4.cut_stop_clause("Stop in the corner.") == (None, "only_stop_clause")
+
+
+def test_cut_without_a_connector_before_the_stop_word_refuses():
+    # descriptions._replace_final_clause refuses these ("no_connector"); keeping the head gave "..., then carefully."
+    for t in ("Go left of the sofa, then carefully stop by the wall.",
+              "Go left of the sofa, and finally stop in the corner."):
+        assert d4.cut_stop_clause(t) == (None, "no_connector")
+        assert d4.d4_text(t, "stop") == (None, "emptied")
 
 
 def test_d4_text_keeps_behind_and_turn_endings():
@@ -240,6 +248,35 @@ def test_twoway_yaw_copy_never_in_eval_but_trained(tmp_path):
     assert {r["id"] for r in recs} == {"scene_a_t000_y1_r0", "scene_a_t000_y1_r1", "scene_a_t000_y1_n"}
 
 
+def test_twoway_records_accepted_pair_not_0_1_keeps_answer_side_text_alt_together(tmp_path):
+    # real frames: 98.6% accept a pair other than (0, 1); here (2, 0), with an infeasible candidate 1 and a 4th one
+    sd = write_sample(tmp_path / "scene_a_t007", left_uv=[(256, 512), (140, 400), (256, 300)],
+                      right_uv=[(256, 512), (300, 380), (256, 300)], accepted=(2, 0), labels=("left", "right"),
+                      extra=[([(256, 512), (390, 420), (256, 300)], "right", True),
+                             ([(256, 512), (200, 450), (256, 300)], "left", False)])
+    meta = json.loads((sd / "meta.json").read_text())
+    for c, n in zip(meta["candidates"], (6.0, 9.9, 6.6, 8.0)):
+        c["length_m"] = n
+    (sd / "meta.json").write_text(json.dumps(meta))
+    path_of = {i: json.loads(build_record(sd, framing="endpoints", candidate=i)["conversations"][1]["value"])["path"]
+               for i in range(4)}
+    assert len({json.dumps(p) for p in path_of.values()}) == 4                       # four distinct routes
+    texts = {2: ("Go right of the sofa.", CHK), 0: ("Go left of the sofa.", CHK)}
+    recs, n = d4.twoway_records(sd, texts, split="eval")
+    assert n == {"described": 2, "notext": 1}
+    by = {r["id"]: r for r in recs}
+    assert set(by) == {"scene_a_t007_r2", "scene_a_t007_r0", "scene_a_t007_n"}
+    for rid, ci, other, side in (("scene_a_t007_r2", 2, 0, "right"), ("scene_a_t007_r0", 0, 2, "left")):
+        r, m = by[rid], by[rid]["habitat_meta"]
+        assert json.loads(r["conversations"][1]["value"])["path"] == path_of[ci]
+        assert m["side"] == side and m["instruction"] == texts[ci][0] and m["alt_path"] == path_of[other]
+        assert r["conversations"][0]["value"] == instruction_endpoints_prompt(*first_last(r), texts[ci][0])
+    z = by["scene_a_t007_n"]["habitat_meta"]                                         # 6.0 < 6.6: candidate 0
+    assert json.loads(by["scene_a_t007_n"]["conversations"][1]["value"])["path"] == path_of[0]
+    assert z["side"] == "left" and z["alt_path"] == path_of[2] and z["tie"] is False
+    d4.assert_pairs(recs)
+
+
 def test_twoway_records_build_failed_drops_frame(tmp_path):
     sd = twoway_sample(tmp_path, 6.4, 6.0)
     meta = json.loads((sd / "meta.json").read_text())
@@ -303,7 +340,7 @@ def test_twoway_text_cuts_in_view_stop_and_keeps_behind():
 
 
 def test_twoway_text_reasons():
-    assert d4.twoway_text(None, _row("Go left."), OBJECTS)[2] == "not_described"
+    assert d4.twoway_text(None, _row("Go left."), OBJECTS)[2] == "no_events_row"      # partial events, not a drop
     assert d4.twoway_text({**_ev(), "reason": "spur"}, _row("Go left."), OBJECTS)[2] == "not_described"
     assert d4.twoway_text(_ev(), None, OBJECTS)[2] == "unlabelled"
     assert d4.twoway_text(_ev(), _row(None, passed=False), OBJECTS)[2] == "rejected"
@@ -319,6 +356,17 @@ def test_twoway_text_recheck_r2():
     assert d4.twoway_text(_ev("turn", events=[TURN]), _row("Go left of the sofa."), OBJECTS)[2] == "recheck_failed"
     assert d4.twoway_text(_ev("turn", events=[TURN]), _row("Go left of the sofa, then turn left."),
                           OBJECTS)[2] == "kept"
+
+
+def test_twoway_final_text_is_the_text_twoway_text_keeps():
+    # the audit page shows twoway_final_text; finalize builds from twoway_text: one code path for the text
+    cases = [(_ev(), _row("Go left of the sofa, then stop just past the lamp.")),
+             (_ev("behind", obj="o1"), _row("Go left of the sofa, then stop behind the table.")),
+             (_ev("behind", obj="o1"), _row("Go left of the sofa, then proceed behind the table.")),
+             (_ev(), _row("Stop just past the lamp.")), (None, _row("Go left.")), (_ev(), None)]
+    for ev, row in cases:
+        text, _, why = d4.twoway_text(ev, row, OBJECTS)
+        assert d4.twoway_final_text(ev, row) == (text, why)
 
 
 def test_texts_made_equal_by_the_cut_count_as_same(tmp_path):
