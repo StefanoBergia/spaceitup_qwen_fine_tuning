@@ -38,6 +38,7 @@ from rover_vlm.eval import (
     aggregate_metrics,
     aggregate_habitat_metrics,
     aggregate_instruction_metrics,
+    aggregate_twoway_metrics,
     wrong_side_metrics,
     choice_metrics,
     habitat_metrics,
@@ -220,6 +221,9 @@ def main() -> None:
         instr = aggregate_instruction_metrics(results)
         if instr is not None:
             summary["instruction"] = instr
+        twoway = aggregate_twoway_metrics(results)
+        if twoway is not None:
+            summary["twoway"] = twoway
         probe = wrong_side_metrics(results)
         if probe is not None:
             summary["wrong_side"] = probe

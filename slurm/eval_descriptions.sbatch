@@ -5,6 +5,7 @@
 #     SETS=steer sbatch slurm/eval_descriptions.sbatch              # the 4 steering stop-pair sets (d1)
 #     SETS=steer_goal ADAPTER=outputs/runs_v4/habitat_train_full/adapter TAG=r4 sbatch slurm/eval_descriptions.sbatch
 #     DATA=data/prepared_habitat_instr_v4 OUT_DIR=outputs/eval_desc_d2 ADAPTER=outputs/runs_desc/d2/adapter TAG=d2 sbatch slurm/eval_descriptions.sbatch
+#     DATA=data/prepared_habitat_d4 OUT_DIR=outputs/eval_d4 ADAPTER=outputs/runs_d4/d4/adapter TAG=d4 SETS=d4 sbatch slurm/eval_descriptions.sbatch
 # metrics.json gains a "description" block. Then, on the login node:
 #     uv run scripts/render_desc_videos.py --set eval_desc_pairs --tag d1
 #SBATCH --job-name=qwen-desc-eval
@@ -38,7 +39,8 @@ case "$SETS" in
     desc)       LIST="eval_desc_entry eval_desc_goal eval_desc_pairs eval_desc_shuffled" ;;
     steer)      LIST="eval_steer_stop_template_entry eval_steer_stop_composed_entry $STEER_GOAL" ;;
     steer_goal) LIST="$STEER_GOAL" ;;
-    *) echo "SETS must be desc, steer or steer_goal, got '$SETS'"; exit 1 ;;
+    d4)         LIST="eval_d4_pairs eval_d4_notext_twoway eval_d4_d3_text eval_d4_d3_notext" ;;
+    *) echo "SETS must be desc, steer, steer_goal or d4, got '$SETS'"; exit 1 ;;
 esac
 for s in $LIST; do run "$s"; done
 echo "all cells done: uv run scripts/render_desc_videos.py --set <set> --tag $TAG; uv run scripts/visualize_steering.py"
