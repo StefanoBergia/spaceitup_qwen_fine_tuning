@@ -41,6 +41,7 @@ h1 { font-size: 22px; font-weight: 600; margin: 0; text-wrap: balance; }
 @media (max-width: 820px) { .main { grid-template-columns: 1fr; } }
 .frame { position: relative; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
 .frame img { display: block; width: 100%; aspect-ratio: 1; max-width: 100%; }
+[hidden] { display: none !important; }
 .frame.two { display: grid; grid-template-columns: 1fr 1fr; }
 .frame .cap { padding: 8px 10px; font-size: 13px; line-height: 1.35; border-top: 1px solid var(--line); }
 .frame .cap b { font-family: var(--mono); font-weight: 500; color: var(--muted); display: block; font-size: 11px; }
@@ -307,7 +308,7 @@ function render() {
     $("side").textContent = "";
     $("kind").textContent = {turn_visible: "visible turn", turn_hidden: "hidden turn", bent: "rescued bent route", spur: "spur drop"}[it.group] || it.group;
   }
-  if (DATA.mode === "d4") { $("side").textContent = ""; $("kind").textContent = it.caption; $("tgtleg").hidden = it.group !== "route"; $("instr").textContent = it.panel; }
+  if (DATA.mode === "d4") { $("side").textContent = ""; $("kind").textContent = it.caption; $("tgtleg").hidden = it.group !== "route"; document.querySelector(".legend").hidden = it.group !== "route"; $("instr").textContent = it.panel; }
   if (DATA.mode === "names") { $("instr").textContent = "Which of these names fit the outlined thing?"; $("side").textContent = ""; $("kind").textContent = it.kind; renderNames(it, m); }
   document.querySelectorAll("#verdicts button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.v === m.verdict)));
   if (document.activeElement !== $("note")) $("note").value = m.note || "";

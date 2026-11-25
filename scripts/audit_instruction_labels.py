@@ -903,6 +903,8 @@ def d4_main(args):
         skipped += not got
     text_items = d4_text_items(json.loads(args.d3_texts.read_text()), args.n_texts, args.seed)
     items = route_items + text_items
+    ids = [i["id"] for i in items]
+    assert len(ids) == len(set(ids)), "route and text item ids collide: marks are keyed by id"
     n_passed = sum(bool(r.get("passed")) for r in desc)
     pop = {"rows": len(desc), "passed": n_passed, "frames_both_passed": len(pairs), "frames_skipped": skipped,
            "no_text_after_cut": sum(not i["after"] for i in text_items)}
