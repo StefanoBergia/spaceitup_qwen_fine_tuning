@@ -1,4 +1,5 @@
-"""prepare_habitat_d4.py: the rows stage lists the two-way routes and skips a root that does not exist yet."""
+"""prepare_habitat_d4.py: the rows stage lists the two-way routes and skips a root that does not exist yet; v0-names;
+the compose launcher's d4 round; finalize assembles the d4 train and eval files."""
 import importlib.util
 import json
 import sys
@@ -128,3 +129,148 @@ def test_launcher_syntax_and_d4_c1_wiring():
     assert 'OUT="${OUT:-outputs/instr_labels_v3}"' in text
     assert 'names_${split}_C1_n2.jsonl' in text or 'names_${s}_C1_n2.jsonl' in text
     assert 'c1) SFX="_c1"' in text and 'desc_${tag}${SFX}_${ROUND}.jsonl' in text   # -> desc_gate_c1_d4.jsonl
+
+
+# --- finalize: d3 records in d4 form + two-way records -> train_d4.json, four eval files, meta_d4.json ---
+
+from rover_vlm import d4  # noqa: E402
+
+D3_PATH = [[0.5, 1.0, 1], [0.5, 0.8, 1], [0.5, 0.6, 1]]
+D3_TEXT = "Go right of the white door, then stop by the wall."
+EVAL_FILES = ("eval_d4_pairs", "eval_d4_notext_twoway", "eval_d4_d3_text", "eval_d4_d3_notext")
+LEFT_TEXT, RIGHT_TEXT = "Go left of the sofa, then stop just past the lamp.", "Go right of the sofa, then proceed behind the table."
+
+
+def _frame(sd, scene, lengths, aug=None):
+    """A two-way frame in `scene` (write_sample + length_m per route + optional meta["aug"])."""
+    write_sample(sd, **UV)
+    meta = json.loads((sd / "meta.json").read_text())
+    meta["scene_id"] = scene
+    for c, n in zip(meta["candidates"], lengths):
+        c["length_m"] = n
+    if aug:
+        meta["aug"] = aug
+    (sd / "meta.json").write_text(json.dumps(meta))
+    return sd
+
+
+def _event(row):
+    """Route 0 ends at an in-view stop (its stop clause is cut), route 1 behind object o1 (its text is kept)."""
+    ci = row["habitat_meta"]["candidate_index"]
+    stop = {"type": "distance", "object": None} if ci == 0 else {"type": "behind", "object": "o1"}
+    return {"id": row["id"], "reason": None, "events": [], "stop": stop, "candidate_index": ci,
+            "pair_id": row["habitat_meta"]["pair_id"], "pose_xz": [0.0, 0.0], "heading_xz": [0.0, 1.0],
+            "goal_xz": [0.0, 5.0]}
+
+
+def _d3(rid, scene, kind="instructed", parent=None):
+    sid = rid.rsplit("_", 1)[0]
+    return {"id": rid, "image": [f"/d3/{sid}/fpv_enhanced.png"],
+            "conversations": [{"from": "human", "value": "d3 prompt"},
+                              {"from": "gpt", "value": json.dumps({"path": D3_PATH}, separators=(",", ":"))}],
+            "habitat_meta": {"kind": kind, "pair_id": f"{sid}_pair", "sample_id": sid, "parent_sample_id": parent,
+                             "scene_id": scene, "source": "augmented" if parent else "original",
+                             "instruction": D3_TEXT, "instruction_source": "cosmos",
+                             "desc_check": {"events": [], "ending": {"type": "stop"}}}}
+
+
+def _write_jsonl(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def _finalize_inputs(tmp_path, compose=True):
+    """2 train frames (scene_a: an original + its yaw copy, whose route 1 the compose job rejected) and 2 eval frames
+    (scene_b: an original + a yaw copy that slipped into the labelset); a v5 dir with 1 d3 train record (scene_c)
+    and 3 d3 eval records (scene_d: a labelled route, its opposite, a yaw copy)."""
+    root, aug_root = tmp_path / "twoway_r030", tmp_path / "twoway_r030_aug"
+    aug = lambda parent: {"parent_sample_id": parent, "yaw_deg": 12.0}         # noqa: E731
+    dirs = {"train": [_frame(root / "train/scene_a/samples/scene_a_t000", "scene_a", (6.4, 6.0)),
+                      _frame(aug_root / "train/scene_a/samples/scene_a_t000_y1", "scene_a", (6.4, 6.0),
+                             aug("scene_a_t000"))],
+            "eval": [_frame(root / "val/scene_b/samples/scene_b_t000", "scene_b", (6.0, 6.5)),
+                     _frame(aug_root / "val/scene_b/samples/scene_b_t000_y1", "scene_b", (6.0, 6.5),
+                            aug("scene_b_t000"))]}
+    out, labels, v5 = tmp_path / "out", tmp_path / "labels", tmp_path / "v5"
+    out.mkdir()
+    for split, sds in dirs.items():
+        rows = d4.twoway_label_rows(sds)
+        (out / f"labelset_{split}.json").write_text(json.dumps(rows))
+        _write_jsonl(out / f"events_{split}.jsonl", [_event(r) for r in rows])
+        _write_jsonl(out / f"objects_{split}.jsonl",
+                     [{"object_id": "o1", "polygon": [[0, 0], [9, 0], [9, 9]], "cells_xz": [[0.0, 2.0]]}])
+        if compose:
+            _write_jsonl(labels / f"desc_{split}_c1_d4.jsonl", [
+                {"id": r["id"], "pair_id": r["habitat_meta"]["pair_id"], "kind": "twoway",
+                 "passed": r["id"] != "scene_a_t000_y1_r1", "instruction_source": "cosmos", "rejects": [],
+                 "description": LEFT_TEXT if r["habitat_meta"]["candidate_index"] == 0 else RIGHT_TEXT}
+                for r in rows])
+    v5.mkdir()
+    (v5 / "train_desc.json").write_text(json.dumps([_d3("scene_c_c000_R", "scene_c")]))
+    (v5 / "eval_desc_entry.json").write_text(json.dumps([
+        _d3("scene_d_c000_R", "scene_d"), _d3("scene_d_c000_L", "scene_d", kind="opposite"),
+        _d3("scene_d_c000_y1_R", "scene_d", parent="scene_d_c000")]))
+    return Namespace(out_dir=out, labels_dir=labels, d3_dir=v5, allow_missing=False)
+
+
+def _load(args, stem):
+    return json.loads((args.out_dir / f"{stem}.json").read_text())
+
+
+def test_finalize_writes_all_files_and_eval_has_no_yaw(tmp_path):
+    args = _finalize_inputs(tmp_path)
+    prep.stage_finalize(args)
+    written = {p.name for p in args.out_dir.glob("*d4*.json")}
+    assert written == {"train_d4.json", "meta_d4.json", *(f"{f}.json" for f in EVAL_FILES)}
+    train, evals, meta = _load(args, "train_d4"), {f: _load(args, f) for f in EVAL_FILES}, _load(args, "meta_d4")
+
+    # eval files: originals only, and none shares a scene with train
+    eval_recs = [r for rs in evals.values() for r in rs]
+    assert eval_recs and not [r["id"] for r in eval_recs if "_y" in r["id"] or d4.is_yaw_copy(r)]
+    assert {r["habitat_meta"]["scene_id"] for r in train} == {"scene_a", "scene_c"}
+    assert {r["habitat_meta"]["scene_id"] for r in eval_recs} == {"scene_b", "scene_d"}
+
+    # train: both two-way frames (yaw copies are trained on; its rejected route 1 loses only its own record) + d3
+    assert sorted(r["id"] for r in train) == sorted([
+        "scene_a_t000_r0", "scene_a_t000_r1", "scene_a_t000_n", "scene_a_t000_y1_r0", "scene_a_t000_y1_n",
+        "scene_c_c000_R"])
+    assert {r["habitat_meta"]["source"] for r in train if r["id"].startswith("scene_a_t000_y1")} == {"twoway_aug"}
+
+    # eval pairs: the cut text (in-view stop) and the kept behind text, same prompt but the text
+    pairs = evals["eval_d4_pairs"]
+    assert [r["id"] for r in pairs] == ["scene_b_t000_r0", "scene_b_t000_r1"]
+    assert [r["habitat_meta"]["instruction"] for r in pairs] == ["Go left of the sofa.", RIGHT_TEXT]
+    assert {r["habitat_meta"]["instruction_source"] for r in pairs} == {"cosmos"}
+    assert all(r["habitat_meta"]["desc_check"]["ending"] == {"type": "none"} for r in pairs)
+    d4.assert_pairs(pairs)
+    (z,) = evals["eval_d4_notext_twoway"]
+    assert z["id"] == "scene_b_t000_n" and z["conversations"][1] == pairs[0]["conversations"][1]   # left is shorter
+
+    # d3 eval: the labelled route only, in both forms; no pair_id survives
+    assert [r["id"] for r in evals["eval_d4_d3_text"]] == ["scene_d_c000_R"]
+    assert [r["id"] for r in evals["eval_d4_d3_notext"]] == ["scene_d_c000_R"]
+    assert evals["eval_d4_d3_text"][0]["habitat_meta"]["instruction"] == "Go right of the white door."
+    assert not [r for r in train + eval_recs if r["habitat_meta"]["kind"] in ("instructed", "opposite")
+                and r["habitat_meta"]["pair_id"]]
+
+    assert meta["files"] == {"train_d4": 6, "eval_d4_pairs": 2, "eval_d4_notext_twoway": 1,
+                             "eval_d4_d3_text": 1, "eval_d4_d3_notext": 1}
+    tw = meta["twoway"]
+    assert tw["eval"]["records"] == {"eval_yaw_copy": 1, "described": 2, "notext": 1}
+    assert tw["train"]["routes"] == {"cut": 2, "kept": 1, "rejected": 1}
+    assert tw["train"]["records"] == {"described": 3, "notext": 2} and tw["eval"]["pairs"] == 1
+    assert meta["d3"]["eval"] == {"yaw_copy": 1, "opposite": 1, "text": 1, "notext": 1}
+    assert sum(meta["d3"]["train"]["reasons"].values()) == 1
+    assert meta["checks"] == {"no_conflicts": True, "pairs_differ_only_in_text": True, "scene_disjoint": True,
+                              "eval_originals_only": True}
+
+
+def test_finalize_missing_compose_rows_need_allow_missing(tmp_path, capsys):
+    args = _finalize_inputs(tmp_path, compose=False)
+    with pytest.raises(SystemExit) as exc:
+        prep.stage_finalize(args)
+    assert "--allow-missing" in str(exc.value) and not (args.out_dir / "train_d4.json").exists()
+    args.allow_missing = True
+    prep.stage_finalize(args)
+    assert _load(args, "eval_d4_pairs") == [] and len(_load(args, "eval_d4_notext_twoway")) == 1
+    assert _load(args, "meta_d4")["twoway"]["train"]["routes"] == {"unlabelled": 4}
