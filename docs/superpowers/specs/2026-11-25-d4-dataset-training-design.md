@@ -213,9 +213,12 @@ All scored on the raw model output, before the user's post-processing.
   ignores the text answers the same path twice and gets 0% by construction. Also follow rate, by side, and the
   identical-output rate.
 - **No description on two-way frames:** shorter-route rate (follow rate with `alt_path` = the longer route), ties
-  apart; and a new **through-the-obstacle rate**: the prediction's middle (25–75% of its length) lies mostly
-  inside the polygon the two routes enclose. Validate it on the ground truth (both GT routes → 0%) and on the
-  straight entry→goal line (→ ~100% when the obstacle is in between).
+  apart; and a new **through-the-obstacle rate** (ruling R9, 2026-11-25): a point of the prediction's middle
+  (25–75% of its length, resampled) counts when it is inside the polygon the two routes enclose AND in the central
+  half of the local corridor (min(dA, dB) > 0.25·(dA + dB), dA and dB its distances to the two routes); the
+  prediction goes through when more than half of its middle points count, and a path with fewer than 2 distinct
+  points never does. Validated on 60 real val frames: GT routes 0%, the straight entry→goal line 95%, routes nudged
+  2–3 cm inward 0%.
 - **d3 eval:** path error and win rate vs the straight line on both forms; `description_follow` on the text form
   with events only (the `desc_check` ending is left out: the goal pins the end).
 - **Intervals:** scene-clustered bootstrap (`clustered_bootstrap_ci`, groups = scene) on every rate — the two-way

@@ -36,6 +36,7 @@ N_SAMPLES = 12
 SETS = {
     "eval_d4_pairs": ("Two-way pairs, both routes described",
                       {"pair_success": ("pair success", True), "follow_rate": ("follow rate", True),
+                       "follow_rate_by_side": ("follow rate", True),          # one row per side found
                        "identical_output": ("identical output on a pair", False),
                        "through_rate": ("through the obstacle", False)}),
     "eval_d4_notext_twoway": ("Two-way frames, no description",
@@ -51,6 +52,9 @@ SETS = {
                            "win_vs_line": ("beats the straight line", True)}),
 }
 PCT = {"path_error": False}      # every other rate prints as a percentage
+# rates over the parsed predictions only (an unparsed one is left out, not a miss): the page shows how many
+PARSED_ONLY = {"path_error", "win_vs_line", "through_rate"}
+BY_SIDE = "follow_rate_by_side"  # unit_values key prefix: follow_rate_by_side:<side>, one table row per side
 
 
 # --- numbers (pure) ---
@@ -70,8 +74,9 @@ def _route(r):
 def unit_values(set_, rows):
     """{rate: {unit_key: value}} and {unit_key: scene} for one cell's prediction rows.
 
-    Pair-level rates are keyed by pair_id, record-level by record id. An unparseable prediction is
-    a miss for follow-type rates and is left out of path error and through-the-obstacle rates."""
+    Pair-level rates are keyed by pair_id, record-level by record id; the pairs' follow rate also
+    per side (f"{BY_SIDE}:<side>"). An unparseable prediction is a miss for follow-type rates and is
+    left out of the PARSED_ONLY rates (path error, win rate, through the obstacle)."""
     out, scene = {}, {}
 
     def put(rate, key, value, r):
@@ -83,9 +88,7 @@ def unit_values(set_, rows):
         for r in rows:
             p, g, a = _route(r)
             follows[r["id"]] = int(bool(p) and instruction_follow(p, g, a)["follows"])
-            if p and set_ == "eval_d4_pairs":
-                put("through_rate", r["id"], through_obstacle(p, g, a), r)
-            if p and set_ == "eval_d4_notext_twoway":
+            if p:
                 put("through_rate", r["id"], through_obstacle(p, g, a), r)
         if set_ == "eval_d4_pairs":
             by_pair = {}
@@ -98,6 +101,7 @@ def unit_values(set_, rows):
                     put("identical_output", k, p[0].get("generated", "").strip() == p[1].get("generated", "").strip(), p[0])
             for r in rows:
                 put("follow_rate", r["id"], follows[r["id"]], r)
+                put(f"{BY_SIDE}:{r['habitat_meta'].get('side') or 'unknown'}", r["id"], follows[r["id"]], r)
         else:
             for r in rows:
                 rate = "shorter_rate_ties" if r["habitat_meta"].get("tie") else "shorter_rate"
@@ -161,11 +165,25 @@ def fmt(v, rate, signed=False):
     return f"{v:{s}.4f}" if rate in PCT else f"{100 * v:{s}.1f}%"
 
 
-def _cell(ci, rate):
+def _cell(ci, rate, unparsed=None):
+    """One rate's cell; `unparsed` (PARSED_ONLY rates): how many predictions the rate leaves out."""
+    left_out = "" if unparsed is None else f", {unparsed} unparsed left out"
     if ci is None:
-        return '<td class="num">–</td>'
+        return f'<td class="num">–<span class="small">{left_out}</span></td>'
     v, lo, hi, n = ci
-    return f'<td class="num">{fmt(v, rate)} <span class="small">[{fmt(lo, rate)}, {fmt(hi, rate)}] n={n}</span></td>'
+    return (f'<td class="num">{fmt(v, rate)} <span class="small">[{fmt(lo, rate)}, {fmt(hi, rate)}] '
+            f'n={n}{left_out}</span></td>')
+
+
+def table_rows(rates, vals):
+    """(rate key, label, higher_is_better) per table row; BY_SIDE becomes one row per side found in vals."""
+    for rate, (label, better) in rates.items():
+        if rate != BY_SIDE:
+            yield rate, label, better
+            continue
+        sides = {k.split(":", 1)[1] for v, _ in vals.values() for k in v if k.startswith(BY_SIDE + ":")}
+        for s in sorted(sides, key=lambda s: (s not in ("left", "right"), s)):
+            yield f"{BY_SIDE}:{s}", f"{label}, {s} route", better
 
 
 def _diff_cell(a, b, groups, rate, better):
@@ -186,17 +204,19 @@ def set_table(set_, cells):
         return f'<section><h2>{html.escape(title)}</h2><p class="small">not run yet (no predictions under {set_}/)</p></section>'
     head = "".join(f"<th>{n}</th>" for _, n in TAGS) + "<th>d4 − d3</th><th>d4 − round 4</th>"
     body = []
-    for rate, (label, better) in rates.items():
+    for rate, label, better in table_rows(rates, vals):
         row, scene = [], {}
         for tag, _ in TAGS:
             if tag in vals:
                 v, sc = vals[tag]
                 scene.update(sc)
-                row.append(_cell(rate_ci(v.get(rate, {}), sc), rate))
+                unparsed = len(cells[(set_, tag)]) - len(v.get(rate, {})) if rate in PARSED_ONLY else None
+                row.append(_cell(rate_ci(v.get(rate, {}), sc), rate, unparsed))
             else:
                 row.append('<td class="num small">not run yet</td>')
         g = {t: vals[t][0].get(rate) for t in vals}
         row += [_diff_cell(g.get("d4"), g.get(o), scene, rate, better) for o in ("d3", "r4")]
+        label += " (parsed only)" if rate in PARSED_ONLY else ""
         body.append(f"<tr><th>{html.escape(label)}</th>{''.join(row)}</tr>")
     return (f'<section><h2>{html.escape(title)}</h2><div class="table-scroll"><table><thead><tr><th></th>{head}</tr></thead>'
             f'<tbody>{"".join(body)}</tbody></table></div>{{samples}}</section>')
@@ -289,8 +309,10 @@ def build_page(eval_dir, data_dir):
 differences are paired on the same pair or record, resampling scenes. A difference is green (better) or red (worse) when its interval excludes zero.</p>
 <p class="note">Success proposal: d4's pair success above d3's and round 4's (interval excludes zero); on the d3 sets d4 within
 the interval of d3 (text form) and of round 4 (goal-only form). On the text sets round 4 is the text-blind reference.</p>
-<p class="note">d4 vs d3 also differs in batch layout (spec decision 7: d4 trains with batch 1 and grad-accum 8 on a 3g.40gb slice),
-so a gap is not purely the data. Scores are on the raw model output.</p></header>
+<p class="note">d4 vs d3 also differs in batch layout (spec decision 7: d4 trains at batch 2 × grad-accum 8 on a 3g.40gb slice,
+d3 trained at 1 × 16 on a 1g slice), so a gap is not purely the data. Scores are on the raw model output. Rates marked
+"parsed only" leave unparsed predictions out (each cell says how many), so their d4 − d3 / d4 − round 4 differences
+run over the predictions both models parsed; every other rate counts an unparsed prediction as a miss.</p></header>
 {sections}
 <section><h3>Regenerate</h3><pre>uv run scripts/visualize_d4.py</pre></section>
 </div></body></html>"""

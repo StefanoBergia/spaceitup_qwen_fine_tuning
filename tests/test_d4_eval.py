@@ -100,3 +100,27 @@ def test_build_page_from_synthetic_dir_with_missing_set(tmp_path):
     assert "100.0%" in page and "0.0%" in page          # d4 pair success 100%, d3's 0%
     assert "batch layout" in page
     assert vd4.build_page(tmp_path / "empty", tmp_path / "no_data").count("not run yet") >= 4
+
+
+def test_follow_rate_by_side_and_parsed_only_rates_show_the_unparsed_count(tmp_path):
+    _load()
+    pairs = [_row("p0left", A, A, B, "twoway", "s1", "pair0", "left"),
+             _row("p0right", A, B, A, "twoway", "s1", "pair0", "right"),           # right not followed
+             _row("p1left", None, A, B, "twoway", "s2", "pair1", "left"),          # unparsed
+             _row("p1right", B, B, A, "twoway", "s2", "pair1", "right")]
+    vals, _ = vd4.unit_values("eval_d4_pairs", pairs)
+    assert vals["follow_rate_by_side:left"] == {"p0left": 1.0, "p1left": 0.0}
+    assert vals["follow_rate_by_side:right"] == {"p0right": 0.0, "p1right": 1.0}
+    assert set(vals["through_rate"]) == {"p0left", "p0right", "p1right"}           # the unparsed one left out
+    d3 = [_row("d0", A, A, B, "instructed", "s1"), _row("d1", None, A, B, "instructed", "s2"),
+          _row("d2", B, A, B, "instructed", "s3")]
+    root = tmp_path / "eval_d4"
+    for set_, rows in (("eval_d4_pairs", pairs), ("eval_d4_d3_notext", d3)):
+        d = root / set_ / "d4"
+        d.mkdir(parents=True)
+        (d / "predictions.json").write_text(json.dumps(rows))
+    page = vd4.build_page(root, tmp_path / "no_data")
+    assert "follow rate, left route" in page and "follow rate, right route" in page
+    # through (pairs), path error and win rate (d3 goal only): parsed only, each shows its 1 unparsed
+    assert page.count("1 unparsed left out") == 3
+    assert "batch 2 × grad-accum 8" in page and "1 × 16" in page and "batch 1 and grad-accum 8" not in page
