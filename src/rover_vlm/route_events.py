@@ -1181,3 +1181,18 @@ def collect_objects(rows):
             objects.setdefault(oid, {**o, "image": r["image"]})
         kept.append(r)
     return kept, list(objects.values())
+
+
+def event_row(rec, stops="d2"):
+    """One events row for a labelset record (rover_vlm.route_events.describe_route; `stops` "d2" or "d3")."""
+    hm = rec["habitat_meta"]
+    sample_dir = Path(rec["image"][0]).parent
+    try:
+        d = describe_route(sample_dir, hm["candidate_index"], stops=stops)
+    except Exception as e:  # noqa: BLE001 — one bad sample is a counted reason, not a dead stage
+        d = {"reason": "error", "events": [], "stop": None, "objects": {},
+             "diag": {"error": f"{type(e).__name__}: {e}"}}
+    return {"id": rec["id"], "sample_dir": str(sample_dir), "image": rec["image"][0],
+            "candidate_index": hm["candidate_index"], "kind": hm.get("kind"),
+            "pair_id": hm.get("pair_id"), "sample_id": hm.get("sample_id"),
+            "fpv_flags": (sample_dir / "fpv_paths.json").exists(), **d}

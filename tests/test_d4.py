@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from conftest import write_sample
 from rover_vlm import d4
 from rover_vlm.habitat_data import endpoints_prompt, instruction_endpoints_prompt
 
@@ -120,3 +121,38 @@ def test_d3_record_emptied_text_becomes_notext(d3_rec):
     rec["habitat_meta"]["instruction"] = "Go right of the white door, then wait by the wall."
     new, why = d4.d3_record_d4(rec)
     assert why == "notext_emptied" and new["habitat_meta"]["prompt_form"] == "d4_notext"
+
+
+def twoway_sample(tmp_path, len_left, len_right, aug=None, name="scene_a_t000"):
+    """A two-way frame: conftest.write_sample plus length_m per candidate and an optional meta["aug"]."""
+    sd = write_sample(tmp_path / name, left_uv=[(256, 512), (140, 400), (256, 300)],
+                      right_uv=[(256, 512), (370, 400), (256, 300)])
+    meta = json.loads((sd / "meta.json").read_text())
+    for c, n in zip(meta["candidates"], (len_left, len_right)):
+        c["length_m"] = n
+    if aug:
+        meta["aug"] = aug
+    (sd / "meta.json").write_text(json.dumps(meta))
+    return sd
+
+
+def test_twoway_label_rows_one_per_accepted_route(tmp_path):
+    sd = twoway_sample(tmp_path, len_left=6.4, len_right=6.1)
+    rows = d4.twoway_label_rows([sd])
+    assert [r["habitat_meta"]["candidate_index"] for r in rows] == [0, 1]
+    assert [r["id"] for r in rows] == [f"{sd.name}_r0", f"{sd.name}_r1"]
+    assert rows[0]["image"] == [str(sd / "fpv_enhanced.png")]
+    assert {r["habitat_meta"]["pair_id"] for r in rows} == {sd.name}
+    assert [r["habitat_meta"]["side"] for r in rows] == ["left", "right"]
+    assert {r["habitat_meta"]["kind"] for r in rows} == {"twoway"}
+
+
+def test_twoway_view_lists_routes_and_uses_parent_for_yaw_copies(tmp_path):
+    sd = twoway_sample(tmp_path, 6.4, 6.1)
+    v = d4.twoway_view(sd)
+    assert v["view_id"] == sd.name and v["scene_id"] == "scene_a"
+    assert v["routes"] == [{"index": 0, "side": "left", "length_m": 6.4},
+                           {"index": 1, "side": "right", "length_m": 6.1}]
+    sd = twoway_sample(tmp_path, 6.4, 6.1, aug={"parent_sample_id": "scene_a_t000", "yaw_deg": 12.0},
+                       name="scene_a_t000_y1")
+    assert d4.twoway_view(sd)["view_id"] == "scene_a_t000"

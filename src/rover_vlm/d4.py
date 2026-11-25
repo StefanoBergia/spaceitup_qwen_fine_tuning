@@ -2,9 +2,11 @@
 description optional. This module turns d3 records into d4 form: the stop clause is cut from the text (the goal pins
 the end), half the views lose their text, the opposite-route rows are dropped. Pure logic, no I/O."""
 import copy
+import json
+from pathlib import Path
 
 from rover_vlm.descriptions import _CONNECTOR, _STOP
-from rover_vlm.habitat_data import endpoints_prompt, instruction_endpoints_prompt
+from rover_vlm.habitat_data import IMAGE_NAME, endpoints_prompt, instruction_endpoints_prompt
 from rover_vlm.instructions import _answer_path, _stable_index
 
 TIE_FRAC = 0.05          # two-way frames: the two routes count as tied within this share
@@ -85,3 +87,31 @@ def d3_record_d4(rec):
             new, why = with_text(rec, text, d4_check(check)), "text"
     new["habitat_meta"].update(rover_radius=RADIUS_D3, source_round="d3")
     return new, why
+
+
+def twoway_view(sample_dir):
+    """One two-way frame: {"sample_id", "scene_id", "view_id", "routes": [{"index", "side", "length_m"}, ...]}, one
+    route per meta["accepted"] index. view_id is the parent frame of a yaw copy (else the frame itself); side is the
+    candidate's own label (`direct` on a few frames)."""
+    sample_dir = Path(sample_dir)
+    meta = json.loads((sample_dir / "meta.json").read_text())
+    sid = meta.get("sample_id", sample_dir.name)
+    cands = meta["candidates"]
+    return {"sample_id": sid, "scene_id": meta.get("scene_id"),
+            "view_id": (meta.get("aug") or {}).get("parent_sample_id") or sid,
+            "routes": [{"index": i, "side": cands[i].get("label"), "length_m": cands[i].get("length_m")}
+                       for i in meta.get("accepted") or []]}
+
+
+def twoway_label_rows(sample_dirs):
+    """Labelset rows (the format route_events.event_row reads) for every accepted route of every two-way frame."""
+    rows = []
+    for sd in sample_dirs:
+        sd = Path(sd)
+        v = twoway_view(sd)
+        for r in v["routes"]:
+            rows.append({"id": f"{v['sample_id']}_r{r['index']}", "image": [str(sd / IMAGE_NAME)],
+                         "habitat_meta": {"candidate_index": r["index"], "pair_id": v["sample_id"],
+                                          "sample_id": v["sample_id"], "kind": "twoway", "side": r["side"],
+                                          "scene_id": v["scene_id"]}})
+    return rows
