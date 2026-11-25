@@ -6,7 +6,7 @@
 #     SETS=steer_goal ADAPTER=outputs/runs_v4/habitat_train_full/adapter TAG=r4 sbatch slurm/eval_descriptions.sbatch
 #     DATA=data/prepared_habitat_instr_v4 OUT_DIR=outputs/eval_desc_d2 ADAPTER=outputs/runs_desc/d2/adapter TAG=d2 sbatch slurm/eval_descriptions.sbatch
 #     DATA=data/prepared_habitat_d4 OUT_DIR=outputs/eval_d4 ADAPTER=outputs/runs_d4/d4/adapter TAG=d4 SETS=d4 sbatch slurm/eval_descriptions.sbatch
-# metrics.json gains a "description" block. Then, on the login node:
+# metrics.json gains a "description" block. The d4 sets also get a "twoway" block. Then, on the login node:
 #     uv run scripts/render_desc_videos.py --set eval_desc_pairs --tag d1
 #SBATCH --job-name=qwen-desc-eval
 #SBATCH --partition=A100

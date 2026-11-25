@@ -841,22 +841,32 @@ def _ending_result(chk, f):
     return kind, f["stop"]
 
 
+THROUGH_CORRIDOR_FRAC = 0.25   # a "through" point is at least this share of the corridor width from each route
+
+
 def through_obstacle(pred_path, route_a, route_b, lo=0.25, hi=0.75):
     """Did the prediction cut through the obstacle between two routes round it?
 
     The routes share their endpoints, so route_a + reversed(route_b) is a closed polygon around
-    the obstacle. True when more than half of the prediction's points between lo and hi of its
-    arclength (resampled to 21) lie inside it; the ends are left out because every route starts
-    and stops on the polygon's corners. A point on the outline (within 0.01) is not inside:
-    a GT route lies on it and must not count as cutting through. Image x, y only."""
+    the obstacle, but it also holds the free floor between each route and the obstacle: a route
+    followed slightly inward is still that route. So a point counts as through only when it is
+    inside the polygon and in the central half of the local corridor, min(dA, dB) >
+    THROUGH_CORRIDOR_FRAC * (dA + dB) with dA, dB its distances to the two routes. True when more
+    than half of the prediction's points between lo and hi of its arclength (resampled to 21)
+    count; the ends are left out because every route starts and stops on the polygon's corners.
+    A path with no arclength (fewer than 2 distinct points) is never through. Image x, y only."""
     from matplotlib.path import Path
     xy = lambda p: np.array([q[:2] for q in p], dtype=float)  # noqa: E731
-    poly = Path(np.vstack([xy(route_a), xy(route_b)[::-1]]))
-    pts = resample_polyline(xy(pred_path), 21)
-    keep = pts[int(round(lo * 20)):int(round(hi * 20)) + 1]
-    ring = poly.vertices
-    d = np.min([_point_segment_dist(keep, ring[i], ring[(i + 1) % len(ring)]) for i in range(len(ring))], axis=0)
-    return bool((poly.contains_points(keep) & (d > 0.01)).mean() > 0.5)
+    a, b, pred = xy(route_a), xy(route_b), xy(pred_path)
+    if len(pred) < 2 or not np.linalg.norm(np.diff(pred, axis=0), axis=1).sum() > 0:
+        return False
+    pts = resample_polyline(pred, 21)[int(round(lo * 20)):int(round(hi * 20)) + 1]
+
+    def dist(route):
+        return np.min([_point_segment_dist(pts, route[i], route[i + 1]) for i in range(len(route) - 1)], axis=0)
+    da, db = dist(a), dist(b)
+    inside = Path(np.vstack([a, b[::-1]])).contains_points(pts)
+    return bool((inside & (np.minimum(da, db) > THROUGH_CORRIDOR_FRAC * (da + db))).mean() > 0.5)
 
 
 def _point_segment_dist(pts, a, b):
@@ -897,10 +907,12 @@ def aggregate_twoway_metrics(records):
     out = {"notext": None, "described": None}
     if nt:
         ties = [r for r in nt if r["habitat_meta"].get("tie")]
+        nontie = [r for r in nt if not r["habitat_meta"].get("tie")]
         out["notext"] = {
             "n": len(nt), "n_ties": len(ties),
             "n_unparsed": sum(not (r.get("parsed") or {}).get("path") for r in nt),
-            "shorter_rate": shorter([r for r in nt if r not in ties]),
+            "n_unparsed_nontie": sum(not (r.get("parsed") or {}).get("path") for r in nontie),
+            "shorter_rate": shorter(nontie),
             "shorter_rate_ties": shorter(ties),
             "through_rate": through(nt),
         }
