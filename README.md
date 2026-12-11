@@ -1709,6 +1709,72 @@ Eval d3 **and d2** on the same v5 sets (`outputs/eval_desc_d3/<set>/<tag>/metric
     uv run scripts/render_desc_videos.py --set <set> --tag d3 --eval-dir outputs/eval_desc_d3 --data-dir $V5
     uv run scripts/visualize_steering.py --tags d3 d2 --eval-dir outputs/eval_desc_d3 --data-dir $V5 --out outputs/steering_report_d3.html
 
+## Goal always given, description optional: d4 (2026-11-25)
+
+Spec `docs/superpowers/specs/2026-11-25-d4-dataset-training-design.md`, plan
+`docs/superpowers/plans/2026-11-25-d4-dataset-training.md`. Once the prompt gives start and goal, a d3 description
+adds almost nothing: there is one route to the goal. d4 trains on **two-way frames** (two real routes round an
+obstacle from a shared entry to one goal; rendered in the generator repo, branch `feat/twoway-frames`, rover radius
+0.3 m) so the text has to pick the route. Every prompt carries the goal; the description is optional:
+
+- **described**: one record per described route, with its own text (both routes of a frame when both passed);
+- **no description**: the target is the **shorter** route; when the two are within 5% in length the frame gets no
+  no-description record (train) or is flagged a tie (eval);
+- the d3 records are mixed in, in d4 form (goal + cut text, or goal only);
+- **the stop-clause cut**: a final in-view stop clause is dropped from every text (the goal already pins the end);
+  behind and turn endings stay. The label audit found 22 of 30 cut texts lost their stop object; kept as
+  designed by the user's choice (2026-12-09).
+
+Names come from the C1 chooser (Qwen3.6 choosing among Gemma, Qwen3.6 and Cosmos-Reason2-32B names, V0 = Gemma).
+A route where two objects share a head noun is dropped (`name:clash`, no fallback namer): ~9–11% of routes.
+
+Run order (CPU steps on the login node; every sbatch: max 3 jobs):
+
+    export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
+    D=data/prepared_habitat_d4; L=outputs/instr_labels_d4
+    uv run scripts/prepare_habitat_d4.py rows        # after the yaw-copy jobs: labelset_{train,eval}.json
+    uv run scripts/prepare_habitat_d4.py events      # ~1 h; events_meta.json: ~88% of routes described
+    DATA=$D OUT=$L VARIANTS="V1 V2 V3" SETS="eval train" sbatch --time=3-00:00:00 slurm/naming_variants.sbatch  # full A100, ~13 h
+    uv run scripts/prepare_habitat_d4.py v0-names
+    DATA=$D OUT=$L MODE=choose CHOOSERS=C1 SETS="eval train" sbatch slurm/naming_variants.sbatch               # full A100, ~2.5 h
+    ROUND=d4 NAMER=c1 DATA=$D OUT=$L sbatch slurm/label_descriptions.sbatch     # gate, 300 routes; exit 2 = accept < 0.90
+    uv run scripts/audit_instruction_labels.py --mode d4 --events $D/events_eval.jsonl --objects $D/objects_eval.jsonl \
+        --desc $L/desc_gate_c1_d4.jsonl --out outputs/d4_label_audit.html  # publish, mark: routes >= 90% OK, cut texts >= 95%
+    ROUND=d4 NAMER=c1 DATA=$D OUT=$L STAGE=full sbatch --time=1-00:00:00 slurm/label_descriptions.sbatch     # 3g, ~11 h
+    uv run scripts/prepare_habitat_d4.py finalize    # meta_d4.json; refuses smoke/partial events and missing yaw copies
+    sbatch --time=1-00:00:00 slurm/train_habitat.sbatch $D/train_d4.json outputs/runs_d4/d4 --save-steps 500 --resume  # 3g, ~8.5 h
+
+Eval (`SETS=d4`: `eval_d4_pairs`, `eval_d4_notext_twoway`, `eval_d4_d3_text`, `eval_d4_d3_notext`) for d4, d3 and
+round 4, then the path videos (`outputs/eval_d4/<set>/<tag>/paths.mp4`) and the report (`outputs/d4_report.html`):
+
+    for t in "d4 outputs/runs_d4/d4/adapter" "d3 outputs/runs_desc/d3/adapter" "r4 outputs/runs_v4/habitat_train_full/adapter"; do
+        set -- $t; SETS=d4 DATA=$D OUT_DIR=outputs/eval_d4 TAG=$1 ADAPTER=$2 sbatch slurm/eval_descriptions.sbatch; done   # ~40 min each
+    uv run scripts/render_desc_videos.py --set <set> --tag <tag> --eval-dir outputs/eval_d4 --data-dir $D
+    uv run scripts/visualize_d4.py
+
+Data (run of 2026-12-09/10): train_d4 30,901 records (11,348 two-way: 4,172 from 1,765 frames + 7,176 from their
+yaw copies; 19,553 d3). Eval: 135 two-way frames with both routes described, 188 two-way frames without text
+(41 ties), 772 d3 records in each form. Training loss 0.300 (d3 0.325).
+
+Results (`outputs/eval_d4/`; 95% scene-clustered intervals; report https://claude.ai/artifact/QTB2wvM4vKkNZ9JFoqY8iu):
+
+| | d4 | d3 | round 4 |
+|---|---|---|---|
+| pair success (both texts of a frame followed) | **93.3%** [88.7, 97.0] | 3.7% | 3.7% |
+| follow rate, described routes | 96.7% | 49.6% | 51.5% |
+| through the obstacle, described | 1.5% | 95.9% | 95.6% |
+| no text: shorter route (non-ties, n=147) | 82.3% | 84.4% | 85.0% |
+| no text: through the obstacle | 8.5% | 94.1% | 90.4% |
+| d3 eval, cut text: path error / beats the straight line | 0.0143 / 71.4% | 0.0188 / 64.5% | 0.0162 / 67.6% |
+| d3 eval, goal only: path error / beats the straight line | 0.0147 / 69.9% | 0.0198 / 63.6% | 0.0157 / 69.3% |
+
+d4 follows the text on two-way frames where d3 and round 4 answer the same path for both texts, and it stops
+cutting through the obstacle. Without text the shorter-route rate is level with both (differences n.s.), but
+90–94% of the older models' paths go through the obstacle, between the two routes; d4 commits to a real route.
+On the d3 sets d4 has the lowest path error and the highest win rate in both forms (paired differences exclude
+zero, except goal-only win rate vs round 4: level); description follow is level at 96%. d4 and d3 also differ
+in batch layout (2 × 8 on 3g vs 1 × 16), so the d3 gap is not purely the data. Training loss is the run average.
+
 ## Visualizations — where each one lives
 
 Every report is a **single self-contained HTML file** (inline CSS/JS, base64 images,
@@ -1728,6 +1794,7 @@ outputs on the login node. All are CPU-only; none need a GPU.
 | Instruction-conditioned paths | `uv run scripts/visualize_instruction_results.py` | `outputs/instruction_results.html` |
 | General instruction model (v2) | `uv run scripts/visualize_instruction_general.py` | `outputs/instruction_general.html` |
 | Prompt framings: no goal / goal / start+goal | `uv run scripts/visualize_framing_comparison.py` | `outputs/framing_comparison.html` |
+| d4: goal always given, description optional | `uv run scripts/visualize_d4.py` | `outputs/d4_report.html` |
 
 Published artifacts (private to the owner; republish the same file path to update in
 place, or pass the URL as `url=` from another session):
@@ -1756,6 +1823,11 @@ Traced fine-tune (reasoning distilled into the path, job 88716):
 Reasoning-trace phase (labelling runs, not model evals — no round applies):
 
 - **How the trace prompt converged, v1 → v6** — https://claude.ai/code/artifact/c1c8c625-5140-453f-b398-48565db9de25
+
+d4 (two-way frames, goal always given):
+
+- **d4 vs d3 vs round 4** — https://claude.ai/artifact/QTB2wvM4vKkNZ9JFoqY8iu
+- d4 label audit (gate marks) — https://claude.ai/artifact/Kt24u3HCe1L3DL8m5EJF6U
 
 The generators build each page's `<title>` from the eval tree's own `model_id` and split
 sizes, so an artifact names the model and round it actually came from rather than

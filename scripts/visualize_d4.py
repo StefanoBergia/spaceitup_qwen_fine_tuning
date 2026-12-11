@@ -303,6 +303,7 @@ def build_page(eval_dir, data_dir):
                        for s in SETS)
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>D4 Eval Report</title>
+<meta name="claude:search" content="An evaluation report comparing three path-prediction models on two-way frames and goal-only frames. Tables of rates with confidence intervals and paired differences, followed by sample frames with predicted and described routes drawn on them. A model benchmark or results page.">
 <style>{v1.CSS}{EXTRA_CSS}</style></head><body><div class="wrap">
 <header><span class="eyebrow">d4 · goal always given, description optional</span><h1>D4 Eval Report</h1>
 <p class="lede">d4, d3 and round 4 on four eval sets. Every rate carries a scene-clustered 95% bootstrap interval;
