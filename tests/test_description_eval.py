@@ -361,3 +361,9 @@ def test_by_stop_groups_visible_stops_by_kind():
 def test_by_stop_is_empty_for_d2_records():
     recs = [_stop_rec("a", None, [0.5, 0.7, 1]), _stop_rec("b", None, [0.5, 0.9, 1])]
     assert aggregate_description_metrics(recs)["by_stop"] == {}
+
+
+def test_description_follow_ending_none_needs_no_stop():
+    chk = {**check([]), "ending": {"type": "none"}}
+    assert description_follow(to_image(LEFT_ROUTE), chk)["stop"] == 1
+    assert description_follow(to_image(LEFT_ROUTE), chk, gt_end_uv=[0.0, 0.0])["follows"] == 1

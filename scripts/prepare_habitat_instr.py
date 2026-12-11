@@ -123,7 +123,7 @@ from rover_vlm.instructions import (
 )
 from rover_vlm import steering
 from rover_vlm.landmarks import select_target
-from rover_vlm.route_events import EVENTS_SCHEMA, EVENTS_SCHEMA_D3, collect_objects, describe_route, stop_kind
+from rover_vlm.route_events import EVENTS_SCHEMA, EVENTS_SCHEMA_D3, collect_objects, event_row, stop_kind
 from rover_vlm.steering import frame_pairs
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -360,21 +360,6 @@ def stage_landmarks(args):
 
 
 EVENT_WORKERS = 4
-
-
-def event_row(rec, stops="d2"):
-    """One events row for a labelset record (rover_vlm.route_events.describe_route; `stops` "d2" or "d3")."""
-    hm = rec["habitat_meta"]
-    sample_dir = Path(rec["image"][0]).parent
-    try:
-        d = describe_route(sample_dir, hm["candidate_index"], stops=stops)
-    except Exception as e:  # noqa: BLE001 — one bad sample is a counted reason, not a dead stage
-        d = {"reason": "error", "events": [], "stop": None, "objects": {},
-             "diag": {"error": f"{type(e).__name__}: {e}"}}
-    return {"id": rec["id"], "sample_dir": str(sample_dir), "image": rec["image"][0],
-            "candidate_index": hm["candidate_index"], "kind": hm.get("kind"),
-            "pair_id": hm.get("pair_id"), "sample_id": hm.get("sample_id"),
-            "fpv_flags": (sample_dir / "fpv_paths.json").exists(), **d}
 
 
 def stage_events(args):

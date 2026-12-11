@@ -45,6 +45,9 @@
 # d3 stop phrases (2026-11-10, spec docs/superpowers/specs/2026-11-10-stop-phrases-d3-design.md): as d2 with ROUND=d3
 #     ROUND=d3 DATA=data/prepared_habitat_instr_v5 NAMER=mix sbatch slurm/label_descriptions.sbatch            # gate
 #     ROUND=d3 DATA=data/prepared_habitat_instr_v5 NAMER=mix STAGE=full sbatch --time=12:00:00 slurm/label_descriptions.sbatch
+# d4 (spec 2026-11-25): names from the C1 chooser (naming_variants.sbatch, DATA/OUT below), compose only
+#     ROUND=d4 NAMER=c1 DATA=data/prepared_habitat_d4 OUT=outputs/instr_labels_d4 sbatch slurm/label_descriptions.sbatch
+#     ROUND=d4 NAMER=c1 DATA=data/prepared_habitat_d4 OUT=outputs/instr_labels_d4 STAGE=full sbatch slurm/label_descriptions.sbatch
 #SBATCH --job-name=cosmos3-label-desc
 #SBATCH --partition=A100
 #SBATCH --gres=gpu:3g.40gb:1
@@ -56,17 +59,18 @@
 #SBATCH --mail-user=telegram:422627024
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")/..}"
-mkdir -p outputs/slurm outputs/instr_labels_v3
+mkdir -p outputs/slurm
 source slurm/cosmos3_serve_lib.sh
 D="${DATA:-data/prepared_habitat_instr_v2}"
-OUT=outputs/instr_labels_v3
+OUT="${OUT:-outputs/instr_labels_v3}"
+mkdir -p "$OUT"
 CONCURRENCY="${CONCURRENCY:-8}"
 UV="${UV:-$HOME/.local/bin/uv}"
 STAGE="${STAGE:-gate}"
-ROUND="${ROUND:-d1}"     # label-file tag: d1, d2 (turn events) or d3 (stop phrases); d2 / d3 files seeded by prepare_habitat_instr.py <round>-seed
+ROUND="${ROUND:-d1}"     # label-file tag: d1, d2 (turn events), d3 (stop phrases) or d4 (two-way frames); d2 / d3 files seeded by prepare_habitat_instr.py <round>-seed
 GATE_SPLIT=eval          # d2 gates only the changed eval routes (events_eval_changed.jsonl, written by d2-seed)
-case "$ROUND" in d1|d2|d3) ;; *) echo "ROUND must be d1, d2 or d3, got '$ROUND'"; exit 1 ;; esac
-if [ "$ROUND" != d1 ]; then
+case "$ROUND" in d1|d2|d3|d4) ;; *) echo "ROUND must be d1, d2, d3 or d4, got '$ROUND'"; exit 1 ;; esac
+if [ "$ROUND" != d1 ] && [ "$ROUND" != d4 ]; then   # d4 gates a plain eval slice: no *_changed files
     GATE_SPLIT=eval_changed
     if [ "$STAGE" = gate ]; then   # only the gate reads the changed-eval files (steer stages need no DATA)
         for f in events objects; do
@@ -89,7 +93,8 @@ case "$NAMER" in
     cosmos) SFX="" ;;
     gemma) SFX="_gemma" ;;   # Gemma outputs never overwrite the Cosmos files
     mix) SFX="_mix" ;;       # desc files only; the names-file suffix is set per phase below
-    *) echo "NAMER must be cosmos, gemma or mix, got '$NAMER'"; exit 1 ;;
+    c1) SFX="_c1" ;;         # compose only: names come from the C1 chooser (names_<split>_C1_n2.jsonl), no name stage
+    *) echo "NAMER must be cosmos, gemma, mix or c1, got '$NAMER'"; exit 1 ;;
 esac
 NAME_SFX="$SFX"            # suffix of the names file written by name_stage / read by compose
 FALLBACK=()                # mix: extra compose args naming the Cosmos fallback names file
@@ -134,7 +139,9 @@ name_stage() {  # name_stage <split> <tag> [--limit N]
 compose_stage() {  # compose_stage <split> <tag> [--limit N] [--gate]
     local s=$1 tag=$2; shift 2
     local first gate limit; parse_opts "$@"
-    local comp_args=(--stage compose --events "$D/events_$s.jsonl" --names "$OUT/names_${tag}${NAME_SFX}_${ROUND}.jsonl" "${FALLBACK[@]}"
+    local names="$OUT/names_${tag}${NAME_SFX}_${ROUND}.jsonl"
+    [ "$NAMER" = c1 ] && names="$OUT/names_${s}_C1_n2.jsonl"   # the chooser names whole splits; a gate reads the eval file
+    local comp_args=(--stage compose --events "$D/events_$s.jsonl" --names "$names" "${FALLBACK[@]}"
                      --out "$OUT/desc_${tag}${SFX}_${ROUND}.jsonl" --endpoint "$BASE/v1" --concurrency "$CONCURRENCY")
     echo; echo "=============== compose: $tag$SFX (pass 1) ==============="
     "$UV" run scripts/label_descriptions.py "${comp_args[@]}" "$first" "${limit[@]}"
@@ -191,7 +198,12 @@ if [ "$STAGE" = "steer" ]; then
     exit 0
 fi
 
-if [ "$NAMER" = "cosmos" ]; then
+if [ "$NAMER" = c1 ]; then
+    for s in eval train; do
+        [ -f "$OUT/names_${s}_C1_n2.jsonl" ] || { echo "missing $OUT/names_${s}_C1_n2.jsonl — run naming_variants.sbatch (C1 chooser)"; exit 1; }
+    done
+fi
+if [ "$NAMER" = "cosmos" ] || [ "$NAMER" = c1 ]; then
     serve "$COSMOS_MODEL"
 else
     serve "$GEMMA_MODEL"
@@ -207,10 +219,11 @@ if [ "$STAGE" = "gate" ]; then
                serve "$COSMOS_MODEL"
                mix_cosmos_phase "$GATE_SPLIT" gate --limit 300
                mix_compose "$GATE_SPLIT" gate --limit 300 --gate ;;
+        c1)    compose_stage "$GATE_SPLIT" gate --limit 300 --gate ;;
         *)     name_stage "$GATE_SPLIT" gate --limit 300
                compose_stage "$GATE_SPLIT" gate --limit 300 --gate ;;
     esac
-    echo "gate labelled — audit it, then: $([ "$NAMER" != cosmos ] && echo "NAMER=$NAMER ")STAGE=full sbatch slurm/label_descriptions.sbatch"
+    echo "gate labelled — audit it, then: ROUND=$ROUND DATA=$D OUT=$OUT $([ "$NAMER" != cosmos ] && echo "NAMER=$NAMER ")STAGE=full sbatch slurm/label_descriptions.sbatch"
     exit 0
 fi
 case "$NAMER" in
@@ -226,6 +239,8 @@ case "$NAMER" in
            mix_compose eval eval
            mix_cosmos_phase train train
            mix_compose train train ;;
+    c1)    compose_stage eval eval
+           compose_stage train train ;;
     *)     name_stage eval eval
            compose_stage eval eval
            name_stage train train

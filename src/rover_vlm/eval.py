@@ -804,7 +804,7 @@ def description_follow(pred_path, check, gt_end_uv=None, stop_tol_uv=STOP_TOL_UV
     waypoint within stop_tol_uv of it; without it, the floor check against goal_xz.
     The ending (desc_check "ending", d2 T2; default a stop): a stop as above, "behind" by behind_followed on the
     object's outline, a "turn" ending adds no check (its turn event is the check). "stop" in the result is the
-    ending's result."""
+    ending's result. A "none" ending (d4 two-way records, the route is all there is) needs no stop either."""
     floor = _floor_path(pred_path, check)
     n = len(check["events"])
     if len(floor) < 2:
@@ -813,7 +813,7 @@ def description_follow(pred_path, check, gt_end_uv=None, stop_tol_uv=STOP_TOL_UV
     kind = (check.get("ending") or {}).get("type", "stop")
     if kind == "behind":
         stop = behind_followed(pred_path, check["ending"].get("outline"), stop_tol_uv)
-    elif kind == "turn":
+    elif kind in ("turn", "none"):
         stop = 1
     elif gt_end_uv is not None:
         end = np.asarray(pred_path[-1][:2], float)
@@ -836,7 +836,89 @@ def _ending_result(chk, f):
     kind = (chk.get("ending") or {}).get("type", "stop")
     if kind == "turn":
         return kind, next((ok for e, ok in zip(chk["events"], f["events"]) if e["type"] == "turn"), 0)
+    if kind == "none":
+        return kind, 1
     return kind, f["stop"]
+
+
+THROUGH_CORRIDOR_FRAC = 0.25   # a "through" point is at least this share of the corridor width from each route
+
+
+def through_obstacle(pred_path, route_a, route_b, lo=0.25, hi=0.75):
+    """Did the prediction cut through the obstacle between two routes round it?
+
+    The routes share their endpoints, so route_a + reversed(route_b) is a closed polygon around
+    the obstacle, but it also holds the free floor between each route and the obstacle: a route
+    followed slightly inward is still that route. So a point counts as through only when it is
+    inside the polygon and in the central half of the local corridor, min(dA, dB) >
+    THROUGH_CORRIDOR_FRAC * (dA + dB) with dA, dB its distances to the two routes. True when more
+    than half of the prediction's points between lo and hi of its arclength (resampled to 21)
+    count; the ends are left out because every route starts and stops on the polygon's corners.
+    A path with no arclength (fewer than 2 distinct points) is never through. Image x, y only."""
+    from matplotlib.path import Path
+    xy = lambda p: np.array([q[:2] for q in p], dtype=float)  # noqa: E731
+    a, b, pred = xy(route_a), xy(route_b), xy(pred_path)
+    if len(pred) < 2 or not np.linalg.norm(np.diff(pred, axis=0), axis=1).sum() > 0:
+        return False
+    pts = resample_polyline(pred, 21)[int(round(lo * 20)):int(round(hi * 20)) + 1]
+
+    def dist(route):
+        return np.min([_point_segment_dist(pts, route[i], route[i + 1]) for i in range(len(route) - 1)], axis=0)
+    da, db = dist(a), dist(b)
+    inside = Path(np.vstack([a, b[::-1]])).contains_points(pts)
+    return bool((inside & (np.minimum(da, db) > THROUGH_CORRIDOR_FRAC * (da + db))).mean() > 0.5)
+
+
+def _point_segment_dist(pts, a, b):
+    """Distance from each of pts (n, 2) to the segment a-b."""
+    ab = b - a
+    t = np.clip((pts - a) @ ab / max(float(ab @ ab), 1e-12), 0.0, 1.0)
+    return np.linalg.norm(pts - (a + t[:, None] * ab), axis=1)
+
+
+def aggregate_twoway_metrics(records):
+    """d4 two-way summary, else None. Parts: "notext" (habitat_meta.kind twoway_notext, answer =
+    the shorter route) and "described" (kind twoway, both routes described); each None when the
+    set has no such record.
+
+    shorter_rate: share of non-tie no-text records whose prediction is nearer (Frechet) the
+    shorter route than the longer one; an unparseable prediction counts as 0 and stays in the
+    denominator (n_unparsed says how many). shorter_rate_ties is the same on ties, where neither
+    route is shorter, so it only shows which side the model leans to. through_rate: share of
+    parsed predictions that cut through the obstacle (see through_obstacle); unparsed are left
+    out there."""
+    def part(kind):
+        return [r for r in records if (r.get("habitat_meta") or {}).get("kind") == kind]
+
+    def route(r):
+        return (r.get("parsed") or {}).get("path"), r["gt"]["path"], r["habitat_meta"]["alt_path"]
+
+    def through(rows):
+        hits = [through_obstacle(p, g, a) for p, g, a in map(route, rows) if p]
+        return float(np.mean(hits)) if hits else None
+
+    def shorter(rows):
+        wins = [bool(p) and instruction_follow(p, g, a)["follows"] for p, g, a in map(route, rows)]
+        return float(np.mean(wins)) if wins else None
+
+    nt, de = part("twoway_notext"), part("twoway")
+    if not nt and not de:
+        return None
+    out = {"notext": None, "described": None}
+    if nt:
+        ties = [r for r in nt if r["habitat_meta"].get("tie")]
+        nontie = [r for r in nt if not r["habitat_meta"].get("tie")]
+        out["notext"] = {
+            "n": len(nt), "n_ties": len(ties),
+            "n_unparsed": sum(not (r.get("parsed") or {}).get("path") for r in nt),
+            "n_unparsed_nontie": sum(not (r.get("parsed") or {}).get("path") for r in nontie),
+            "shorter_rate": shorter(nontie),
+            "shorter_rate_ties": shorter(ties),
+            "through_rate": through(nt),
+        }
+    if de:
+        out["described"] = {"n": len(de), "through_rate": through(de)}
+    return out
 
 
 def aggregate_description_metrics(records):

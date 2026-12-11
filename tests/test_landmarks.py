@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from rover_vlm.landmarks import (
-    FREE, OCC, Camera, Grid, components, convex_hull, densify,
+    FREE, OCC, Camera, Grid, components, convex_hull, densify, route_entry_uv,
 )
 
 
@@ -386,3 +386,14 @@ def test_audit_d1_title_carries_the_desc_stem_unless_default():
     spec.loader.exec_module(audit)
     assert audit.d1_title(Path("x/desc_gate_d1.jsonl")) == "Route Description Audit"
     assert audit.d1_title(Path("x/desc_gate_gemma_d1.jsonl")) == "Route Description Audit \u2014 desc_gate_gemma_d1"
+
+
+def test_route_entry_uv_straight_ahead_enters_bottom_centre():
+    cam = Camera((0.0, 0.0), (1.0, 0.0))
+    uv = route_entry_uv(cam, [(0.0, 0.0), (5.0, 0.0)])
+    assert abs(uv[0] - 0.5) < 1e-6 and abs(uv[1] - 1.0) < 0.02
+
+
+def test_route_entry_uv_none_when_behind_camera():
+    cam = Camera((0.0, 0.0), (1.0, 0.0))
+    assert route_entry_uv(cam, [(0.0, 0.0), (-3.0, 0.0)]) is None

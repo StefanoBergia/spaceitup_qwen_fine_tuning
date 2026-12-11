@@ -35,6 +35,9 @@ _DATA_BASE = Path("/nfs/projects/spaceitup/rover_navigation/data")
 #: Both render trees: the original yaw-0 samples and the yaw-jittered re-render.
 DATASET_ROOTS = (_DATA_BASE / "habitat_generated", _DATA_BASE / "habitat_generated_aug")
 DATASET_ROOT = DATASET_ROOTS[0]  # back-compat alias for single-root callers
+# d4 two-way frames (spec 2026-11-25): the generator clone's trees, originals and yaw copies. Not in DATASET_ROOTS.
+_TWOWAY_BASE = Path("/nfs/home/bergia/Projects/SPACEITUP/spaceitup-habitat/output")
+TWOWAY_ROOTS = (_TWOWAY_BASE / "twoway_r030", _TWOWAY_BASE / "twoway_r030_aug")
 MANIFEST_TRAIN = _DATA_BASE / "manifest_train.jsonl"
 MANIFEST_VAL = _DATA_BASE / "manifest_val.jsonl"
 IMAGE_NAME = "fpv_enhanced.png"
